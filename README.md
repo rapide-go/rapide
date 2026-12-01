@@ -1,29 +1,23 @@
 # Rapide
 
-**Expressive DX. Go 1.27. Single Binary.**
+**Idiomatic Go 1.27. Batteries Included. Single Binary.**
 
-Rapide is a full-stack, zero-dependency Go 1.27 web framework inspired by **Laravel**, built from the ground up on Go 1.27 and the Go standard library.
+Rapide is a cohesive, zero-dependency Go 1.27 web framework built directly on `net/http`, `context.Context`, explicit dependency injection, and Go 1.27 generic receiver methods.
 
-Deploy an entire web application — HTTP server, generic ORM, SQL-backed queues & chains/batches, task scheduler, persistent sessions, cache, Sanctum API tokens, Socialite OAuth2, real-time Live Inertia props, auto-generated TypeScript routes & types, OpenAPI 3.1 docs, and SSE broadcasting — as **one compiled binary** with zero external infrastructure required to start.
+Deploy an entire web application — `ServeMux` routing, graceful server lifecycle, `database.DB` generics (with optional `sqlc` support), SQL-backed queues, task scheduler, sessions, Sanctum API tokens, Socialite OAuth2, real-time Live Inertia props, TypeScript route/type codegen, OpenAPI 3.1 docs, and SSE broadcasting — as **one compiled binary** with zero external infrastructure required.
 
 ---
 
 ## Installation
 
 ```bash
-# Install the Rapide CLI
-go install github.com/rapide-go/rapide/cmd/rapide@v0.1.1
-
-# Or add Rapide to an existing Go 1.27 module
-go get github.com/rapide-go/rapide@v0.1.1
+go get github.com/rapide-go/rapide@latest
 ```
 
-Scaffold and run a new app:
+Or install the CLI:
 
 ```bash
-rapide new my-app
-cd my-app
-rapide dev
+go install github.com/rapide-go/rapide/cmd/rapide@latest
 ```
 
 ---
@@ -31,108 +25,83 @@ rapide dev
 ## Quick Taste
 
 ```go
-// app/http/requests/post_request.go
+// app/http/handlers/posts.go
+type Posts struct {
+	DB    *database.DB
+	Cache *cache.Cache
+}
+
 type CreatePostRequest struct {
-    Title string `json:"title" validate:"required,min=3,max=140"`
-    Body  string `json:"body" validate:"required,min=10"`
+	Title string `json:"title" validate:"required,min=3,max=140"`
+	Body  string `json:"body" validate:"required,min=10"`
 }
 
-func (r *CreatePostRequest) PrepareForValidation() {
-    r.Title = strings.TrimSpace(r.Title)
+func (h *Posts) Index(w http.ResponseWriter, r *http.Request) error {
+	posts, err := h.DB.All[models.Post](r.Context(),
+		`SELECT id, title, slug, body, created_at FROM posts WHERE deleted_at IS NULL ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return err
+	}
+	return rapide.JSON(w, http.StatusOK, posts)
 }
 
-// app/http/controllers/post_controller.go
-var Posts = &PostController{}
+func (h *Posts) Store(ctx context.Context, in CreatePostRequest) (models.Post, error) {
+	if err := validation.Validate(&in); err != nil {
+		return models.Post{}, err
+	}
 
-type PostController struct{}
+	post, err := h.DB.One[models.Post](ctx,
+		`INSERT INTO posts (title, slug, body) VALUES (?, ?, ?) RETURNING *`,
+		in.Title, str.Slug(in.Title), in.Body,
+	)
+	if err != nil {
+		return models.Post{}, err
+	}
 
-func (ctrl *PostController) Index(c *ctx.Ctx) ([]models.Post, error) {
-    return query.Query[models.Post]().Latest().Get()
+	_ = h.Cache.Delete(ctx, "posts:all")
+	return post, nil
 }
 
-func (ctrl *PostController) Store(c *ctx.Ctx, in requests.CreatePostRequest) (models.Post, error) {
-    post, err := query.Query[models.Post]().Create(models.Post{
-        Title: in.Title,
-        Slug:  str.Slug(in.Title),
-        Body:  in.Body,
-    })
-    if err != nil {
-        return models.Post{}, err
-    }
+// routes/routes.go
+func Register(r *rapide.Router, d Deps) {
+	posts := &handlers.Posts{DB: d.DB, Cache: d.Cache}
 
-    cache.Forget("posts:all")
-    events.Dispatch(events.PostPublished{Post: post})
-    return post, nil
-}
-
-// routes/api.go
-func RegisterAPI(r *router.Router) {
-    r.Group("/api", func(api *router.Router) {
-        api.Use(middleware.Throttle(60, time.Minute))
-        api.GetTyped("/posts", controllers.Posts.Index).SetName("posts.index")
-        api.PostTyped("/posts", controllers.Posts.Store).SetName("posts.store")
-    })
+	r.Group("/api", func(api *rapide.Router) {
+		api.Use(middleware.Throttle(60, time.Minute))
+		api.Get("/posts", posts.Index).Name("posts.index")
+		rapide.RegisterJSON(api, http.MethodPost, "/posts", posts.Store).Name("posts.store")
+	})
 }
 ```
 
 ---
 
-## Minimal Bootstrap (`bootstrap/app.go`)
+## Minimal Bootstrap
 
 ```go
-func Configure() (*rapide.App, error) {
-    return rapide.New(
-        rapide.WithMiddleware(middleware.WebDefaults(
-            inertia.MiddlewareFromConfig(inertia.ShareAuth(func(id any) (models.User, error) {
-                return query.Query[models.User]().Find(id)
-            })),
-        )...),
-        rapide.WithRoutes(routes.RegisterWeb, routes.RegisterAPI),
-        rapide.WithHealth(),
-        rapide.WithOpenAPI("My API", "1.0.0"),
-        rapide.WithLiveInertia(),
-        rapide.WithTypeGen(),
-        rapide.WithProviders(Providers()...),
-    )
-}
+logger, closer, _ := applog.New(cfg.Log)
+db, _ := database.Open(ctx, cfg.DB)
+
+r := rapide.NewRouter(rapide.WithRouterLogger(logger))
+r.Use(middleware.WebDefaults(logger)...)
+
+routes.Register(r, routes.Deps{DB: db, Cache: cache.New(cache.NewMemory())})
+
+srv := rapide.NewServer(cfg.Server, r,
+	rapide.WithLogger(logger),
+	rapide.WithCleanup("db", db.Close),
+)
+log.Fatal(srv.RunUntilSignal())
 ```
 
 ---
 
-## Signature Features
+## Highlights
 
 - **Zero External Dependencies** — 100% Go 1.27 standard library in core (`CGO_ENABLED=0` single-binary deploys).
-- **Generic ORM & Query Builder** — `query.Query[models.Post]().Where("slug", slug).FirstOrFail()`, eager loading, `iter.Seq2` streaming cursors, reversible migrations, factories, and model observers.
-- **Type-Safe Go → TypeScript Codegen (`http/typegen/`)** — Run `go run . gen:ts` (or `rapide.WithTypeGen()`) to generate `types.ts`, typed `routes.ts` (with `same-origin` credentials + `X-CSRF-TOKEN` forwarding), and `live.ts` straight from your Go routes & structs.
-- **Real-Time Live Inertia Props (`/_inertia/live`)** — Mark props with `inertia.Live(stats, "dashboard", "post.created")` and bridge domain events via `inertia.LiveOnEvent[PostPublished]("dashboard", "post.created")` for automatic targeted partial reloads over native SSE (no WebSockets, no Redis).
-- **Batteries Included** — Persistent SQL/memory sessions, cache (`RememberCoalesced`, `Touch`), SQL-backed queues + chains/batches, task scheduler, local/S3 storage (`os.OpenRoot` confined), SMTP/Resend mail, i18n, Sanctum API tokens, Socialite OAuth2, Gates/Policies, and `testkit` fakes.
-- **Hardened by Default** — CSRF verification, session-fixation regeneration on login, open-redirect protection, bounded JSON/upload decoding, rate limiting (`http/ratelimit`), and security headers out of the box.
-
----
-
-## CLI Highlights
-
-```bash
-rapide new <name>             # Scaffold a new application
-rapide dev                    # Hot-reload dev server
-rapide make:model Post -m -c  # Model + migration + controller
-go run . migrate              # Run pending database migrations
-go run . gen:ts               # Generate TypeScript types, routes & live client
-go run . route:list           # Inspect all registered routes
-rapide build                  # Build stripped zero-CGO production binary
-```
-
----
-
-## Documentation & Ecosystem
-
-- **Full Documentation:** **[github.com/rapide-go/docs](https://github.com/rapide-go/docs)**
-- **Inertia.js v3 Adapter:** [github.com/rapide-go/inertia-go](https://github.com/rapide-go/inertia-go)
-- **Observability Dashboard:** [github.com/rapide-go/watch](https://github.com/rapide-go/watch)
-- **Full-Stack Starter App:** [github.com/rapide-go/starter](https://github.com/rapide-go/starter)
-
----
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+- **Modern Go 1.27 Stdlib** — `net/http.ServeMux` routing, standard `func(http.Handler) http.Handler` middleware, `encoding/json/v2`, `uuid.NewV7()`, `slog.NewMultiHandler`, `http.NewCrossOriginProtection()` CSRF, `os.Root` confined storage, and `iter.Seq2` streaming.
+- **Database Generics + Optional `sqlc`** — `db.All[T]`, `db.One[T]`, `db.Iter[T]`, and `db.Tx`; `*database.DB` and `*database.Tx` implement `sqlc`'s `DBTX` interface directly.
+- **Type-Safe Go → TypeScript Codegen (`http/typegen/`)** — Generates `types.ts`, `routes.ts`, and `live.ts` straight from your Go routes and structs.
+- **Real-Time Live Inertia Props (`/_inertia/live`)** — `inertia.NotifyLive` triggers targeted browser partial reloads over native SSE (no WebSockets, no Redis).
+- **Role & Permission Authorization (`auth.Require`, `auth.Authorizer`)** — Compile-time checked domain methods and `http.Handler` middleware with zero global state.
