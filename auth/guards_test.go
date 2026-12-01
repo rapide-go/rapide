@@ -1,12 +1,13 @@
-package auth
+package auth_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/rapide-go/rapide/http/ctx"
+	"github.com/rapide-go/rapide/auth"
 	"github.com/rapide-go/rapide/session"
 )
 
@@ -16,38 +17,41 @@ type testUser struct {
 }
 
 func TestSessionRedirectAndResolve(t *testing.T) {
-	loader := func(id any) (testUser, error) {
+	t.Parallel()
+
+	loader := func(_ context.Context, id any) (testUser, error) {
 		return testUser{ID: id.(int), Name: "Ada"}, nil
 	}
 
+	mw := session.Middleware("rapide_session", time.Hour)(
+		auth.SessionRedirect("/login", loader)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})),
+	)
+
 	// Unauthenticated browser request -> 302 redirect to /login
-	mw := session.Middleware("rapide_session", time.Hour)(SessionRedirect("/login", loader)(func(c *ctx.Ctx) error {
-		return c.Text("ok")
-	}))
-	w := httptest.NewRecorder()
-	c := ctx.New(w, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
-	if err := mw(c); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if w.Code != http.StatusFound || w.Header().Get("Location") != "/login" {
-		t.Fatalf("expected 302 -> /login, got %d (%q)", w.Code, w.Header().Get("Location"))
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/login" {
+		t.Fatalf("expected 302 -> /login, got %d (%q)", rec.Code, rec.Header().Get("Location"))
 	}
 
 	// Unauthenticated JSON request -> 401
 	reqJSON := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
 	reqJSON.Header.Set("Accept", "application/json")
-	cJSON := ctx.New(httptest.NewRecorder(), reqJSON)
-	err := mw(cJSON)
-	if err == nil {
-		t.Fatal("expected 401 error for JSON request")
+	recJSON := httptest.NewRecorder()
+	mw.ServeHTTP(recJSON, reqJSON)
+	if recJSON.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for JSON request, got %d", recJSON.Code)
 	}
 
 	// Check / Guest helpers
-	if Check[testUser](cJSON) || !Guest[testUser](cJSON) {
-		t.Fatal("expected Guest=true and Check=false before SetUser")
+	ctx := t.Context()
+	if auth.Check[testUser](ctx) || !auth.Guest[testUser](ctx) {
+		t.Fatal("expected Guest=true and Check=false before WithUser")
 	}
-	SetUser(cJSON, testUser{ID: 1, Name: "Ada"})
-	if !Check[testUser](cJSON) || Guest[testUser](cJSON) {
-		t.Fatal("expected Check=true and Guest=false after SetUser")
+	ctx = auth.WithUser(ctx, testUser{ID: 1, Name: "Ada"})
+	if !auth.Check[testUser](ctx) || auth.Guest[testUser](ctx) {
+		t.Fatal("expected Check=true and Guest=false after WithUser")
 	}
 }

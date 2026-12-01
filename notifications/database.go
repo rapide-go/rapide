@@ -3,10 +3,8 @@ package notify
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"time"
-
-	"github.com/rapide-go/rapide/container"
 )
 
 // DatabaseNotification is implemented by notifications persisted to the `_notifications` table.
@@ -92,9 +90,4 @@ func (s *Store) UnreadFor(ctx context.Context, notifiableID string) ([]StoredNot
 func (s *Store) MarkAsRead(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE _notifications SET read_at = ? WHERE id = ?", time.Now().UTC(), id)
 	return err
-}
-
-// SetStore binds the default notification *Store into the Rapide container.
-func SetStore(s *Store) {
-	container.Register[*Store](s)
 }

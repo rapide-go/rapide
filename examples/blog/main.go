@@ -3,136 +3,133 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
+	"github.com/rapide-go/rapide"
 	"github.com/rapide-go/rapide/cache"
-	"github.com/rapide-go/rapide/collections"
 	"github.com/rapide-go/rapide/config"
-	"github.com/rapide-go/rapide/database/model"
-	"github.com/rapide-go/rapide/events"
-	"github.com/rapide-go/rapide/foundation"
-	"github.com/rapide-go/rapide/http/ctx"
-	applog "github.com/rapide-go/rapide/log"
+	"github.com/rapide-go/rapide/http/middleware"
 	"github.com/rapide-go/rapide/queue"
-	"github.com/rapide-go/rapide/routing"
+	"github.com/rapide-go/rapide/validation"
 )
 
-// --- Domain Model ---
-
-type Post struct {
-	model.Model
-	Title string `db:"title" json:"title"`
-	Body  string `db:"body" json:"body"`
+type AppConfig struct {
+	Name   string `env:"APP_NAME" default:"Rapide Blog"`
+	Server rapide.ServerConfig
 }
 
-// --- Typed Request DTO ---
+type Post struct {
+	ID        int64     `json:"id"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"created_at"`
+}
 
 type CreatePostRequest struct {
 	Title string `json:"title" validate:"required,min=3,max=140"`
 	Body  string `json:"body" validate:"required,min=10"`
 }
 
-// --- Typed Event & Background Job ---
-
-type PostPublished struct {
-	Post Post
+type blogHandler struct {
+	mu     sync.RWMutex
+	posts  []Post
+	nextID int64
+	cache  *cache.Cache
+	jobs   *queue.Pool
+	logger *slog.Logger
 }
 
-type NotifySubscribersJob struct {
-	PostID int64
-	Title  string
-}
-
-func (j NotifySubscribersJob) Handle(ctx context.Context) error {
-	applog.Info("sending notifications for published post", "post_id", j.PostID, "title", j.Title)
-	return nil
-}
-
-// --- Typed Config ---
-
-type AppConfig struct {
-	Name string `env:"APP_NAME" default:"Rapide Blog"`
-	Port int    `env:"APP_PORT" default:"8080"`
-}
-
-// --- Simple In-Memory Store for Demo ---
-
-var (
-	postsMu sync.RWMutex
-	posts         = []Post{}
-	nextID  int64 = 1
-)
-
-func main() {
-	_ = config.LoadEnv(".env")
-	cfg, err := config.Load[AppConfig]()
+func (h *blogHandler) list(w http.ResponseWriter, r *http.Request) error {
+	posts, err := h.cache.Remember[[]Post](r.Context(), "posts:all", 10*time.Second, func(_ context.Context) ([]Post, error) {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		cp := make([]Post, len(h.posts))
+		copy(cp, h.posts)
+		return cp, nil
+	})
 	if err != nil {
-		log.Fatal(err)
+		return err
+	}
+	return rapide.JSON(w, http.StatusOK, posts)
+}
+
+func (h *blogHandler) create(w http.ResponseWriter, r *http.Request) error {
+	req, err := rapide.DecodeJSON[CreatePostRequest](r)
+	if err != nil {
+		return err
+	}
+	if err := validation.Validate(&req); err != nil {
+		if verrs, ok := err.(validation.Errors); ok {
+			flat := make(map[string]string, len(verrs))
+			for k, v := range verrs {
+				if len(v) > 0 {
+					flat[k] = v[0]
+				}
+			}
+			return rapide.ValidationError(flat)
+		}
+		return err
 	}
 
-	// Register typed event listener
-	events.Listen(func(e PostPublished) {
-		queue.Dispatch(NotifySubscribersJob{
-			PostID: e.Post.ID,
-			Title:  e.Post.Title,
-		})
+	h.mu.Lock()
+	post := Post{
+		ID:        h.nextID,
+		Title:     req.Title,
+		Body:      req.Body,
+		CreatedAt: time.Now().UTC(),
+	}
+	h.nextID++
+	h.posts = append(h.posts, post)
+	h.mu.Unlock()
+
+	_ = h.cache.Delete(r.Context(), "posts:all")
+	_ = h.jobs.Push(queue.JobFunc(func(ctx context.Context) error {
+		h.logger.InfoContext(ctx, "notifying subscribers", "post_id", post.ID, "title", post.Title)
+		return nil
+	}))
+
+	return rapide.JSON(w, http.StatusCreated, post)
+}
+
+func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg, err := config.Load[AppConfig](config.WithEnvFile(".env"))
+	if err != nil {
+		logger.Error("config load failed", "error", err)
+		os.Exit(1)
+	}
+
+	pool := queue.NewPool(2, 64)
+	h := &blogHandler{
+		nextID: 1,
+		cache:  cache.New(cache.NewMemory()),
+		jobs:   pool,
+		logger: logger,
+	}
+
+	r := rapide.NewRouter(rapide.WithRouterLogger(logger))
+	r.Use(middleware.WebDefaults(logger)...)
+	r.Get("/{$}", func(w http.ResponseWriter, _ *http.Request) error {
+		return rapide.Text(w, http.StatusOK, fmt.Sprintf("Welcome to %s", cfg.Name))
 	})
+	r.Get("/posts", h.list).Name("posts.index")
+	r.Post("/posts", h.create).Name("posts.store")
 
-	r := router.New()
-
-	// Request logging middleware
-	r.Use(func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			start := time.Now()
-			err := next(c)
-			applog.Info("http", "method", c.Request.Method, "path", c.Request.URL.Path, "ms", time.Since(start).Milliseconds())
-			return err
-		}
-	})
-
-	r.Group("/api", func(api *router.Router) {
-		// Typed output handler + generic cache.Remember facade
-		api.Get("/posts", router.HandleOut(func(c *ctx.Ctx) ([]Post, error) {
-			return cache.Remember("posts:all", 30*time.Second, func() ([]Post, error) {
-				postsMu.RLock()
-				defer postsMu.RUnlock()
-				return collect.From(posts).Items(), nil
-			})
-		}))
-
-		// Flagship generic handler: auto-decode, validate (422 JSON), execute, serialize
-		api.Post("/posts", router.Handle(func(c *ctx.Ctx, in CreatePostRequest) (Post, error) {
-			postsMu.Lock()
-			post := Post{
-				ID:        nextID,
-				CreatedAt: time.Now().UTC(),
-				UpdatedAt: time.Now().UTC(),
-				Title:     in.Title,
-				Body:      in.Body,
-			}
-			nextID++
-			posts = append(posts, post)
-			postsMu.Unlock()
-
-			cache.Forget("posts:all")
-			events.Dispatch(PostPublished{Post: post})
-
-			c.Status(http.StatusCreated)
-			return post, nil
-		}))
-	})
-
-	app := foundation.New(
-		cache.Provider{},
-		queue.Provider{Workers: 4},
+	srv := rapide.NewServer(cfg.Server, r,
+		rapide.WithLogger(logger),
+		rapide.WithBackground("queue", func(ctx context.Context) error {
+			pool.Start(ctx)
+			<-ctx.Done()
+			return pool.Stop(context.Background())
+		}),
 	)
 
-	addr := fmt.Sprintf(":%d", cfg.Port)
-	applog.Info("starting server", "app", cfg.Name, "addr", addr)
-	if err := app.Serve(addr, r); err != nil {
-		log.Fatal(err)
+	if err := srv.RunUntilSignal(); err != nil {
+		logger.Error("server exited with error", "error", err)
+		os.Exit(1)
 	}
 }

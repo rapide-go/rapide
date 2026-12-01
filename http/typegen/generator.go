@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	router "github.com/rapide-go/rapide/routing"
+	"github.com/rapide-go/rapide"
 	"github.com/rapide-go/rapide/support/option"
 )
 
@@ -50,7 +50,7 @@ func New(opts ...option.Option[Config]) *Generator {
 }
 
 // Run inspects routes, emits all target files, and writes them atomically (refusing symlinks).
-func (g *Generator) Run(r *router.Router) error {
+func (g *Generator) Run(r *rapide.Router) error {
 	if strings.ContainsRune(g.cfg.OutDir, '\x00') {
 		return fmt.Errorf("typegen: invalid output directory")
 	}
@@ -80,17 +80,17 @@ func (g *Generator) Run(r *router.Router) error {
 }
 
 // Generate is the default convenience entrypoint writing TypeScript bindings into outDir.
-func Generate(r *router.Router, outDir string) error {
+func Generate(r *rapide.Router, outDir string) error {
 	return New(WithOutputDir(outDir)).Run(r)
 }
 
 // GenerateTypes renders TypeScript interface definitions for routes.
-func GenerateTypes(routes []router.RouteInfo) string {
+func GenerateTypes(routes []rapide.RouteInfo) string {
 	return NewTSEmitter().EmitTypes(Inspect(routes))
 }
 
 // GenerateRoutes renders TypeScript route helpers for routes.
-func GenerateRoutes(routes []router.RouteInfo) string {
+func GenerateRoutes(routes []rapide.RouteInfo) string {
 	return NewTSEmitter().EmitRoutes(Inspect(routes))
 }
 

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	router "github.com/rapide-go/rapide/routing"
+	"github.com/rapide-go/rapide"
 )
 
 const maxTypeDepth = 32
@@ -53,7 +53,7 @@ type RouteDef struct {
 }
 
 // Inspect reflects routes into a deterministic, cycle-safe Schema IR.
-func Inspect(routes []router.RouteInfo) *Schema {
+func Inspect(routes []rapide.RouteInfo) *Schema {
 	ins := &inspector{
 		seen:      make(map[reflect.Type]string),
 		usedNames: make(map[string]reflect.Type),
@@ -71,17 +71,17 @@ func Inspect(routes []router.RouteInfo) *Schema {
 	}
 
 	// Deduplicate named routes (last-registered wins).
-	byName := make(map[string]router.RouteInfo, len(routes))
+	byName := make(map[string]rapide.RouteInfo, len(routes))
 	for _, rt := range routes {
 		if rt.Name != "" {
 			byName[rt.Name] = rt
 		}
 	}
-	named := make([]router.RouteInfo, 0, len(byName))
+	named := make([]rapide.RouteInfo, 0, len(byName))
 	for _, rt := range byName {
 		named = append(named, rt)
 	}
-	slices.SortFunc(named, func(a, b router.RouteInfo) int {
+	slices.SortFunc(named, func(a, b rapide.RouteInfo) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 
@@ -286,9 +286,9 @@ func isOpaqueTextType(t reflect.Type) bool {
 	return true
 }
 
-func sortRoutesDeterministic(routes []router.RouteInfo) []router.RouteInfo {
+func sortRoutesDeterministic(routes []rapide.RouteInfo) []rapide.RouteInfo {
 	sorted := slices.Clone(routes)
-	slices.SortFunc(sorted, func(a, b router.RouteInfo) int {
+	slices.SortFunc(sorted, func(a, b rapide.RouteInfo) int {
 		if c := strings.Compare(a.Name, b.Name); c != 0 {
 			return c
 		}

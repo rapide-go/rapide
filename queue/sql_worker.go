@@ -2,10 +2,10 @@ package queue
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
-
-	"github.com/rapide-go/rapide/database/query"
 )
 
 // ProcessNext claims and runs the next ready job on queueName.
@@ -13,12 +13,16 @@ func (s *SQLStore) ProcessNext(ctx context.Context, queueName string) (bool, err
 	if queueName == "" {
 		queueName = "default"
 	}
-	job, err := s.jobs(ctx).
-		Where("queue", "=", queueName).
-		Where("available_at", "<=", time.Now().UTC().Unix()).
-		OrderBy("id", "ASC").
-		First()
-	if err == query.ErrNotFound {
+	q := fmt.Sprintf(
+		"SELECT id, queue, name, payload, attempts, max_attempts, available_at, created_at FROM jobs WHERE queue = %s AND available_at <= %s ORDER BY id ASC LIMIT 1",
+		s.dialect.Placeholder(1), s.dialect.Placeholder(2),
+	)
+	var job StoredJob
+	err := s.db.QueryRowContext(ctx, q, queueName, time.Now().UTC().Unix()).Scan(
+		&job.ID, &job.Queue, &job.Name, &job.Payload,
+		&job.Attempts, &job.MaxAttempts, &job.AvailableAt, &job.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
@@ -39,54 +43,70 @@ func (s *SQLStore) ProcessNext(ctx context.Context, queueName string) (bool, err
 			return true, s.moveToFailed(ctx, job, err)
 		}
 		backoff := time.Duration(nextAttempts*nextAttempts) * time.Second
-		_, uerr := s.jobs(ctx).Where("id", "=", job.ID).Update(map[string]any{
-			"attempts":     nextAttempts,
-			"available_at": time.Now().UTC().Add(backoff).Unix(),
-		})
+		upd := fmt.Sprintf(
+			"UPDATE jobs SET attempts = %s, available_at = %s WHERE id = %s",
+			s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3),
+		)
+		_, uerr := s.db.ExecContext(ctx, upd, nextAttempts, time.Now().UTC().Add(backoff).Unix(), job.ID)
 		return true, uerr
 	}
 
-	_, err = s.jobs(ctx).Where("id", "=", job.ID).Delete()
+	del := fmt.Sprintf("DELETE FROM jobs WHERE id = %s", s.dialect.Placeholder(1))
+	_, err = s.db.ExecContext(ctx, del, job.ID)
 	return true, err
 }
 
 func (s *SQLStore) moveToFailed(ctx context.Context, job StoredJob, runErr error) error {
-	if _, err := s.failed(ctx).Create(FailedJob{
-		Queue:    job.Queue,
-		Name:     job.Name,
-		Payload:  job.Payload,
-		Error:    runErr.Error(),
-		FailedAt: time.Now().UTC().Unix(),
-	}); err != nil {
+	ins := fmt.Sprintf(
+		"INSERT INTO failed_jobs (queue, name, payload, error, failed_at) VALUES (%s, %s, %s, %s, %s)",
+		s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3),
+		s.dialect.Placeholder(4), s.dialect.Placeholder(5),
+	)
+	if _, err := s.db.ExecContext(ctx, ins, job.Queue, job.Name, job.Payload, runErr.Error(), time.Now().UTC().Unix()); err != nil {
 		return err
 	}
-	_, err := s.jobs(ctx).Where("id", "=", job.ID).Delete()
+	del := fmt.Sprintf("DELETE FROM jobs WHERE id = %s", s.dialect.Placeholder(1))
+	_, err := s.db.ExecContext(ctx, del, job.ID)
 	return err
 }
 
 // FailedJobs lists all records currently in `failed_jobs`.
 func (s *SQLStore) FailedJobs(ctx context.Context) ([]FailedJob, error) {
-	return s.failed(ctx).OrderBy("id", "DESC").Get()
+	rows, err := s.db.QueryContext(ctx, "SELECT id, queue, name, payload, error, failed_at FROM failed_jobs ORDER BY id DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []FailedJob
+	for rows.Next() {
+		var f FailedJob
+		if err := rows.Scan(&f.ID, &f.Queue, &f.Name, &f.Payload, &f.Error, &f.FailedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
 }
 
 // RetryFailed moves a failed job by ID back onto the active queue.
 func (s *SQLStore) RetryFailed(ctx context.Context, failedID int64) error {
-	fj, err := s.failed(ctx).Find(failedID)
-	if err != nil {
+	q := fmt.Sprintf("SELECT id, queue, name, payload, error, failed_at FROM failed_jobs WHERE id = %s", s.dialect.Placeholder(1))
+	var fj FailedJob
+	if err := s.db.QueryRowContext(ctx, q, failedID).Scan(&fj.ID, &fj.Queue, &fj.Name, &fj.Payload, &fj.Error, &fj.FailedAt); err != nil {
 		return err
 	}
 	now := time.Now().UTC().Unix()
-	if _, err := s.jobs(ctx).Create(StoredJob{
-		Queue:       fj.Queue,
-		Name:        fj.Name,
-		Payload:     fj.Payload,
-		MaxAttempts: 3,
-		AvailableAt: now,
-		CreatedAt:   now,
-	}); err != nil {
+	ins := fmt.Sprintf(
+		"INSERT INTO jobs (queue, name, payload, attempts, max_attempts, available_at, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+		s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3),
+		s.dialect.Placeholder(4), s.dialect.Placeholder(5), s.dialect.Placeholder(6), s.dialect.Placeholder(7),
+	)
+	if _, err := s.db.ExecContext(ctx, ins, fj.Queue, fj.Name, fj.Payload, 0, 3, now, now); err != nil {
 		return err
 	}
-	_, err = s.failed(ctx).Where("id", "=", failedID).Delete()
+	del := fmt.Sprintf("DELETE FROM failed_jobs WHERE id = %s", s.dialect.Placeholder(1))
+	_, err := s.db.ExecContext(ctx, del, failedID)
 	return err
 }
 
@@ -101,8 +121,11 @@ func (s *SQLStore) RunWorker(ctx context.Context, queueName string, pollInterval
 			return ctx.Err()
 		default:
 		}
-		processed, err := s.ProcessNext(ctx, queueName)
-		if err != nil || !processed {
+		worked, err := s.ProcessNext(ctx, queueName)
+		if err != nil {
+			return err
+		}
+		if !worked {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

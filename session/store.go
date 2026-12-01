@@ -3,15 +3,8 @@ package session
 import (
 	"context"
 	"maps"
-	"slices"
 	"sync"
 	"time"
-
-	"github.com/rapide-go/rapide/config"
-	"github.com/rapide-go/rapide/container"
-	"github.com/rapide-go/rapide/database/query"
-	"github.com/rapide-go/rapide/foundation"
-	"github.com/rapide-go/rapide/support/manager"
 )
 
 // Store abstracts session persistence (MemoryStore, SQLStore, Redis, etc.).
@@ -22,7 +15,7 @@ type Store interface {
 	Sweep(ctx context.Context, now time.Time) error
 }
 
-// MemoryStore is the default thread-safe in-memory session Store.
+// MemoryStore is a thread-safe in-memory session Store.
 type MemoryStore struct {
 	mu        sync.RWMutex
 	items     map[string]memEntry
@@ -42,7 +35,7 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
-func (m *MemoryStore) Load(_ context.Context, id string) (map[string]any, time.Time, bool, error) {
+func (m *MemoryStore) Load(ctx context.Context, id string) (map[string]any, time.Time, bool, error) {
 	now := time.Now()
 	m.mu.RLock()
 	entry, ok := m.items[id]
@@ -51,7 +44,7 @@ func (m *MemoryStore) Load(_ context.Context, id string) (map[string]any, time.T
 		return nil, time.Time{}, false, nil
 	}
 	if now.After(entry.expiresAt) {
-		_ = m.Delete(context.Background(), id)
+		_ = m.Delete(ctx, id)
 		return nil, time.Time{}, false, nil
 	}
 	cp := make(map[string]any, len(entry.data))
@@ -91,52 +84,5 @@ func (m *MemoryStore) Sweep(_ context.Context, now time.Time) error {
 	}
 	m.lastSweep = now
 	m.mu.Unlock()
-	return nil
-}
-
-func tryManager() (*manager.Manager[Store], error) {
-	return container.TryUse[*manager.Manager[Store]]()
-}
-
-// Manager returns the multi-driver *manager.Manager[Store] bound in the container.
-func Manager() *manager.Manager[Store] {
-	return container.Use[*manager.Manager[Store]]()
-}
-
-// DefaultStore returns the default session Store bound in the container.
-func DefaultStore() Store {
-	if m, err := container.TryUse[*manager.Manager[Store]](); err == nil && m != nil {
-		return m.Default()
-	}
-	return container.Use[Store]()
-}
-
-// Provider registers session Stores into the Rapide container.
-type Provider struct {
-	foundation.BaseProvider
-	Default string
-	Stores  map[string]Store
-}
-
-func (p Provider) Register(app *foundation.App) error {
-	m := manager.New[Store]()
-	m.Set("memory", NewMemoryStore())
-	for name, st := range p.Stores {
-		m.Set(name, st)
-	}
-	def := p.Default
-	if def == "" {
-		def = config.Get("session.driver", "memory")
-	}
-	if (def == "sql" || def == "database") && !slices.Contains(m.Names(), def) {
-		table := config.Get("session.table", "sessions")
-		m.Register(def, func() (Store, error) {
-			return NewSQLStore(query.DB(), query.DefaultDialect, table)
-		})
-	}
-	if def != "" && slices.Contains(m.Names(), def) {
-		m.SetDefault(def)
-	}
-	container.Bind[*manager.Manager[Store]](app.Container, m)
 	return nil
 }

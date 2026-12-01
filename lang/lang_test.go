@@ -5,12 +5,13 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/rapide-go/rapide/http/ctx"
+	"github.com/rapide-go/rapide"
 	"github.com/rapide-go/rapide/lang"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 func TestTranslatorAndMiddleware(t *testing.T) {
+	t.Parallel()
+
 	tr := lang.New("en")
 	tr.LoadMap("en", map[string]string{
 		"welcome": "Welcome, :name!",
@@ -36,10 +37,10 @@ func TestTranslatorAndMiddleware(t *testing.T) {
 		t.Fatalf("choice 5: %q", got)
 	}
 
-	r := router.New()
+	r := rapide.NewRouter()
 	r.Use(lang.Middleware("en"))
-	r.Get("/greet", func(c *ctx.Ctx) error {
-		return c.Text(tr.Get(lang.Locale(c), "welcome", map[string]any{"name": "Ada"}))
+	r.Get("/greet", func(w http.ResponseWriter, req *http.Request) error {
+		return rapide.Text(w, http.StatusOK, tr.T(req.Context(), "welcome", map[string]any{"name": "Ada"}))
 	})
 
 	rec := httptest.NewRecorder()

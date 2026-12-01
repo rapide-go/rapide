@@ -2,15 +2,15 @@ package view
 
 import (
 	"maps"
+	"net/http"
 	"strings"
 	"sync"
 
-	"github.com/rapide-go/rapide/http/ctx"
 	"github.com/rapide-go/rapide/session"
 )
 
 // ComposerFunc enriches view data right before rendering.
-type ComposerFunc func(c *ctx.Ctx, data map[string]any)
+type ComposerFunc func(r *http.Request, data map[string]any)
 
 type composerEntry struct {
 	pattern string
@@ -30,8 +30,7 @@ func Share(key string, value any) {
 	sharedMu.Unlock()
 }
 
-// Composer registers a callback invoked before rendering views matching pattern
-// ("*" for all views, "blog/*" for a prefix, or an exact name like "login.html").
+// Composer registers a callback invoked before rendering views matching pattern.
 func Composer(pattern string, fn ComposerFunc) {
 	if pattern == "" {
 		pattern = "*"
@@ -41,8 +40,7 @@ func Composer(pattern string, fn ComposerFunc) {
 	sharedMu.Unlock()
 }
 
-func prepareData(c *ctx.Ctx, viewName string, data any) any {
-	// If the caller passed a strongly-typed struct (via view.Define[T]), pass it directly.
+func prepareData(r *http.Request, viewName string, data any) any {
 	if data != nil {
 		if _, isMap := data.(map[string]any); !isMap {
 			return data
@@ -61,16 +59,15 @@ func prepareData(c *ctx.Ctx, viewName string, data any) any {
 	}
 	sharedMu.RUnlock()
 
-	// Automatically expose CSRFToken and RequestPath when Ctx/Session are available.
-	if c != nil {
-		merged["RequestPath"] = c.Request.URL.Path
-		if sess := session.Current(c); sess != nil {
+	if r != nil {
+		merged["RequestPath"] = r.URL.Path
+		if sess := session.FromContext(r.Context()); sess != nil {
 			merged["CSRFToken"] = sess.CSRFToken()
 		}
 	}
 
 	for _, fn := range matched {
-		fn(c, merged)
+		fn(r, merged)
 	}
 
 	if m, ok := data.(map[string]any); ok {

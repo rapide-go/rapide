@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -8,8 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
-
-	"github.com/rapide-go/rapide/database/query"
 )
 
 // Factory builds and persists typed model instances T with optional state overrides
@@ -68,16 +67,16 @@ func (f *Factory[T]) MakeMany() []T {
 	return out
 }
 
-// Create inserts a single T into the default database via query.Query[T]().Create.
-func (f *Factory[T]) Create() (T, error) {
-	return query.Query[T]().Create(f.Make())
+// Create inserts a single T using the provided persistence function.
+func (f *Factory[T]) Create(ctx context.Context, insert func(context.Context, T) (T, error)) (T, error) {
+	return insert(ctx, f.Make())
 }
 
-// CreateMany inserts Count() instances of T into the default database.
-func (f *Factory[T]) CreateMany() ([]T, error) {
+// CreateMany inserts Count() instances of T using the provided persistence function.
+func (f *Factory[T]) CreateMany(ctx context.Context, insert func(context.Context, T) (T, error)) ([]T, error) {
 	out := make([]T, 0, f.count)
 	for range f.count {
-		created, err := f.Create()
+		created, err := insert(ctx, f.Make())
 		if err != nil {
 			return out, err
 		}

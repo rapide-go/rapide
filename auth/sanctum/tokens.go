@@ -7,7 +7,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -15,11 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rapide-go/rapide/container"
 	"github.com/rapide-go/rapide/database/dialect"
-	"github.com/rapide-go/rapide/database/query"
 	"github.com/rapide-go/rapide/database/schema"
-	"github.com/rapide-go/rapide/foundation"
 )
 
 var (
@@ -27,7 +24,7 @@ var (
 	ErrExpiredToken = errors.New("sanctum: personal access token expired")
 )
 
-// AccessToken is the ORM model backing `personal_access_tokens`.
+// AccessToken represents a row in `personal_access_tokens`.
 type AccessToken struct {
 	ID            int64    `db:"id"`
 	UserID        string   `db:"user_id"`
@@ -40,8 +37,6 @@ type AccessToken struct {
 	Abilities     []string `db:"-"`
 }
 
-func (AccessToken) TableName() string { return "personal_access_tokens" }
-
 // Can reports whether this token grants ability (or wildcard "*").
 func (t *AccessToken) Can(ability string) bool {
 	if t == nil {
@@ -50,7 +45,7 @@ func (t *AccessToken) Can(ability string) bool {
 	return slices.Contains(t.Abilities, "*") || slices.Contains(t.Abilities, ability)
 }
 
-// Manager persists and validates revocable personal access tokens using Rapide's schema + ORM.
+// Manager persists and validates revocable personal access tokens.
 type Manager struct {
 	db      *sql.DB
 	dialect dialect.Dialect
@@ -59,7 +54,7 @@ type Manager struct {
 // NewManager ensures `personal_access_tokens` exists via database/schema and returns a Manager.
 func NewManager(db *sql.DB, d dialect.Dialect) (*Manager, error) {
 	if d == nil {
-		d = query.DefaultDialect
+		d = dialect.SQLite{}
 	}
 	err := schema.NewBuilder(db, d).Create("personal_access_tokens", func(t *schema.Table) {
 		t.ID()
@@ -77,12 +72,8 @@ func NewManager(db *sql.DB, d dialect.Dialect) (*Manager, error) {
 	return &Manager{db: db, dialect: d}, nil
 }
 
-func (m *Manager) q(c context.Context) *query.Builder[AccessToken] {
-	return query.QueryOn[AccessToken](m.db).WithContext(c).WithDialect(m.dialect)
-}
-
 // CreateToken issues a new personal access token and returns (plainText "id|secret", *AccessToken, error).
-func (m *Manager) CreateToken(c context.Context, userID, name string, abilities []string, ttl time.Duration) (string, *AccessToken, error) {
+func (m *Manager) CreateToken(ctx context.Context, userID, name string, abilities []string, ttl time.Duration) (string, *AccessToken, error) {
 	if len(abilities) == 0 {
 		abilities = []string{"*"}
 	}
@@ -101,24 +92,35 @@ func (m *Manager) CreateToken(c context.Context, userID, name string, abilities 
 	if ttl > 0 {
 		expUnix = now.Add(ttl).Unix()
 	}
+	tokHash := hashToken(secret)
+	createdAt := now.Unix()
 
-	created, err := m.q(c).Create(AccessToken{
-		UserID:        userID,
-		Name:          name,
-		TokenHash:     hashToken(secret),
-		AbilitiesJSON: string(abilitiesRaw),
-		ExpiresAtUnix: expUnix,
-		CreatedAtUnix: now.Unix(),
-	})
+	q := fmt.Sprintf(
+		"INSERT INTO personal_access_tokens (user_id, name, token_hash, abilities, expires_at, last_used_at, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+		m.dialect.Placeholder(1), m.dialect.Placeholder(2), m.dialect.Placeholder(3),
+		m.dialect.Placeholder(4), m.dialect.Placeholder(5), m.dialect.Placeholder(6), m.dialect.Placeholder(7),
+	)
+	res, err := m.db.ExecContext(ctx, q, userID, name, tokHash, string(abilitiesRaw), expUnix, int64(0), createdAt)
 	if err != nil {
 		return "", nil, err
 	}
-	created.Abilities = abilities
-	return fmt.Sprintf("%d|%s", created.ID, secret), &created, nil
+	id, _ := res.LastInsertId()
+
+	tok := &AccessToken{
+		ID:            id,
+		UserID:        userID,
+		Name:          name,
+		TokenHash:     tokHash,
+		AbilitiesJSON: string(abilitiesRaw),
+		ExpiresAtUnix: expUnix,
+		CreatedAtUnix: createdAt,
+		Abilities:     abilities,
+	}
+	return fmt.Sprintf("%d|%s", id, secret), tok, nil
 }
 
 // Verify validates an `id|secret` or raw `secret` bearer token and updates last_used_at.
-func (m *Manager) Verify(c context.Context, plainText string) (*AccessToken, error) {
+func (m *Manager) Verify(ctx context.Context, plainText string) (*AccessToken, error) {
 	plainText = strings.TrimSpace(plainText)
 	if plainText == "" {
 		return nil, ErrInvalidToken
@@ -137,15 +139,23 @@ func (m *Manager) Verify(c context.Context, plainText string) (*AccessToken, err
 
 	wantHash := hashToken(secret)
 	var (
-		tok AccessToken
-		err error
+		q   string
+		arg any
 	)
 	if idPart > 0 {
-		tok, err = m.q(c).Find(idPart)
+		q = fmt.Sprintf("SELECT id, user_id, name, token_hash, abilities, expires_at, last_used_at, created_at FROM personal_access_tokens WHERE id = %s", m.dialect.Placeholder(1))
+		arg = idPart
 	} else {
-		tok, err = m.q(c).Where("token_hash", "=", wantHash).First()
+		q = fmt.Sprintf("SELECT id, user_id, name, token_hash, abilities, expires_at, last_used_at, created_at FROM personal_access_tokens WHERE token_hash = %s", m.dialect.Placeholder(1))
+		arg = wantHash
 	}
-	if err == query.ErrNotFound {
+
+	var tok AccessToken
+	err := m.db.QueryRowContext(ctx, q, arg).Scan(
+		&tok.ID, &tok.UserID, &tok.Name, &tok.TokenHash,
+		&tok.AbilitiesJSON, &tok.ExpiresAtUnix, &tok.LastUsedUnix, &tok.CreatedAtUnix,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrInvalidToken
 	}
 	if err != nil {
@@ -161,45 +171,25 @@ func (m *Manager) Verify(c context.Context, plainText string) (*AccessToken, err
 	}
 	_ = json.Unmarshal([]byte(tok.AbilitiesJSON), &tok.Abilities)
 	tok.LastUsedUnix = now
-	_, _ = m.q(c).Where("id", "=", tok.ID).Update(map[string]any{"last_used_at": now})
+
+	upd := fmt.Sprintf("UPDATE personal_access_tokens SET last_used_at = %s WHERE id = %s",
+		m.dialect.Placeholder(1), m.dialect.Placeholder(2))
+	_, _ = m.db.ExecContext(ctx, upd, now, tok.ID)
 	return &tok, nil
 }
 
 // Revoke deletes a single personal access token by ID.
-func (m *Manager) Revoke(c context.Context, tokenID int64) error {
-	_, err := m.q(c).Where("id", "=", tokenID).Delete()
+func (m *Manager) Revoke(ctx context.Context, tokenID int64) error {
+	q := fmt.Sprintf("DELETE FROM personal_access_tokens WHERE id = %s", m.dialect.Placeholder(1))
+	_, err := m.db.ExecContext(ctx, q, tokenID)
 	return err
 }
 
 // RevokeAll deletes every personal access token belonging to userID.
-func (m *Manager) RevokeAll(c context.Context, userID string) error {
-	_, err := m.q(c).Where("user_id", "=", userID).Delete()
+func (m *Manager) RevokeAll(ctx context.Context, userID string) error {
+	q := fmt.Sprintf("DELETE FROM personal_access_tokens WHERE user_id = %s", m.dialect.Placeholder(1))
+	_, err := m.db.ExecContext(ctx, q, userID)
 	return err
-}
-
-// Default returns the container-bound *Manager.
-func Default() *Manager {
-	return container.Use[*Manager]()
-}
-
-// Provider registers a Sanctum *Manager into the Rapide container.
-type Provider struct {
-	foundation.BaseProvider
-	DB      *sql.DB
-	Dialect dialect.Dialect
-}
-
-func (p Provider) Register(app *foundation.App) error {
-	db := p.DB
-	if db == nil {
-		db = query.DB()
-	}
-	m, err := NewManager(db, p.Dialect)
-	if err != nil {
-		return err
-	}
-	container.Bind[*Manager](app.Container, m)
-	return nil
 }
 
 func hashToken(secret string) string {

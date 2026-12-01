@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net/http"
 	"sync"
 
-	"github.com/rapide-go/rapide/http/ctx"
 	"github.com/rapide-go/rapide/view"
 )
 
@@ -31,8 +31,8 @@ var bufPool = sync.Pool{
 	},
 }
 
-// Render executes comp into a pooled buffer and writes the HTML response to c.
-func Render(c *ctx.Ctx, comp Component) error {
+// Render executes comp into a pooled buffer and writes the HTML response to w.
+func Render(w http.ResponseWriter, comp Component) error {
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer bufPool.Put(buf)
@@ -40,9 +40,10 @@ func Render(c *ctx.Ctx, comp Component) error {
 	if err := comp.Render(buf); err != nil {
 		return err
 	}
-	out := make([]byte, buf.Len())
-	copy(out, buf.Bytes())
-	return c.HTML(out)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, err := w.Write(buf.Bytes())
+	return err
 }
 
 // RenderToString executes comp and returns the rendered HTML string.

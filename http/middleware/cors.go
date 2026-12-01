@@ -4,10 +4,6 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
-	"github.com/rapide-go/rapide/support/option"
 )
 
 // CORSOptions configures Cross-Origin Resource Sharing headers.
@@ -20,73 +16,78 @@ type CORSOptions struct {
 	MaxAge           int
 }
 
-func WithAllowOrigin(origin string) option.Option[CORSOptions] {
+func WithAllowOrigin(origin string) func(*CORSOptions) {
 	return func(c *CORSOptions) { c.AllowOrigin = origin }
 }
 
-func WithAllowOrigins(origins ...string) option.Option[CORSOptions] {
+func WithAllowOrigins(origins ...string) func(*CORSOptions) {
 	return func(c *CORSOptions) { c.AllowOrigins = origins }
 }
 
-func WithAllowMethods(methods string) option.Option[CORSOptions] {
+func WithAllowMethods(methods string) func(*CORSOptions) {
 	return func(c *CORSOptions) { c.AllowMethods = methods }
 }
 
-func WithAllowHeaders(headers string) option.Option[CORSOptions] {
+func WithAllowHeaders(headers string) func(*CORSOptions) {
 	return func(c *CORSOptions) { c.AllowHeaders = headers }
 }
 
-func WithAllowCredentials(allow bool) option.Option[CORSOptions] {
+func WithAllowCredentials(allow bool) func(*CORSOptions) {
 	return func(c *CORSOptions) { c.AllowCredentials = allow }
 }
 
-func WithCORSMaxAge(seconds int) option.Option[CORSOptions] {
+func WithCORSMaxAge(seconds int) func(*CORSOptions) {
 	return func(c *CORSOptions) { c.MaxAge = seconds }
 }
 
 // CORS attaches hardened CORS headers and short-circuits OPTIONS preflight requests.
 // Refuses to emit Access-Control-Allow-Credentials alongside a wildcard "*" origin.
-func CORS(opts ...option.Option[CORSOptions]) router.Middleware {
+func CORS(opts ...func(*CORSOptions)) func(http.Handler) http.Handler {
 	cfg := CORSOptions{
 		AllowOrigin:  "*",
 		AllowMethods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
 		AllowHeaders: "Accept, Authorization, Content-Type, X-Requested-With",
 		MaxAge:       600,
 	}
-	option.Apply(&cfg, opts...)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			origin := c.Header("Origin")
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
 			allowedOrigin := ""
 			if len(cfg.AllowOrigins) > 0 {
 				if origin != "" && slices.Contains(cfg.AllowOrigins, origin) {
 					allowedOrigin = origin
-					c.Writer.Header().Add("Vary", "Origin")
+					w.Header().Add("Vary", "Origin")
 				}
 			} else if cfg.AllowOrigin != "" {
 				allowedOrigin = cfg.AllowOrigin
 				if allowedOrigin != "*" {
-					c.Writer.Header().Add("Vary", "Origin")
+					w.Header().Add("Vary", "Origin")
 				}
 			}
 
 			if allowedOrigin != "" {
-				c.SetHeader("Access-Control-Allow-Origin", allowedOrigin)
-				c.SetHeader("Access-Control-Allow-Methods", cfg.AllowMethods)
-				c.SetHeader("Access-Control-Allow-Headers", cfg.AllowHeaders)
+				w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+				w.Header().Set("Access-Control-Allow-Methods", cfg.AllowMethods)
+				w.Header().Set("Access-Control-Allow-Headers", cfg.AllowHeaders)
 				if cfg.AllowCredentials && allowedOrigin != "*" {
-					c.SetHeader("Access-Control-Allow-Credentials", "true")
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
 				}
 				if cfg.MaxAge > 0 {
-					c.SetHeader("Access-Control-Max-Age", strconv.Itoa(cfg.MaxAge))
+					w.Header().Set("Access-Control-Max-Age", strconv.Itoa(cfg.MaxAge))
 				}
 			}
 
-			if c.Request.Method == http.MethodOptions {
-				return c.NoContent()
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
 			}
-			return next(c)
-		}
+			next.ServeHTTP(w, r)
+		})
 	}
 }

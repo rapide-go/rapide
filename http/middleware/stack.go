@@ -1,23 +1,20 @@
 package middleware
 
 import (
-	"github.com/rapide-go/rapide/lang"
-	router "github.com/rapide-go/rapide/routing"
-	"github.com/rapide-go/rapide/session"
+	"log/slog"
+	"net/http"
 )
 
-// WebDefaults returns Rapide's hardened default global middleware stack
-// (RequestID, Recover, SecurityHeaders, Logger, CORS, Locale, Session) —
-// mirroring Rapide's default web middleware group.
-func WebDefaults(extra ...router.Middleware) []router.Middleware {
-	stack := []router.Middleware{
-		RequestID(),
-		Recover(),
+// WebDefaults returns Rapide's hardened default HTTP middleware stack
+// (RequestID, Recover, SecurityHeaders, Logger, CORS, CrossOriginProtection CSRF).
+func WebDefaults(logger *slog.Logger, extra ...func(http.Handler) http.Handler) []func(http.Handler) http.Handler {
+	stack := []func(http.Handler) http.Handler{
+		RequestID(logger),
+		Recover(logger),
 		SecurityHeaders(),
-		Logger(),
+		Logger(logger),
 		CORS(),
-		lang.Middleware(""),
-		session.MiddlewareFromConfig(),
+		CSRF(nil),
 	}
 	return append(stack, extra...)
 }

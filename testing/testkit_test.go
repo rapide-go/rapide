@@ -1,14 +1,13 @@
 package testkit_test
 
 import (
-	"context"
+	"net/http"
 	"testing"
 	"time"
 
+	"github.com/rapide-go/rapide"
 	"github.com/rapide-go/rapide/auth"
-	"github.com/rapide-go/rapide/http/ctx"
 	"github.com/rapide-go/rapide/mail"
-	router "github.com/rapide-go/rapide/routing"
 	testkit "github.com/rapide-go/rapide/testing"
 )
 
@@ -17,23 +16,25 @@ type testActor struct {
 }
 
 func TestSuiteActingAsAndFakeMail(t *testing.T) {
-	fm := testkit.FakeMail(t)
+	t.Parallel()
+
+	fm := testkit.NewFakeMailer()
 	fm.AssertNothingSent(t)
 
-	r := router.New()
-	r.Get("/me", func(c *ctx.Ctx) error {
-		u, err := auth.MustUser[testActor](c)
-		if err != nil {
-			return err
+	r := rapide.NewRouter()
+	r.Get("/me", func(w http.ResponseWriter, req *http.Request) error {
+		u, ok := auth.FromContext[testActor](req.Context())
+		if !ok {
+			return rapide.ErrUnauthorized
 		}
-		_ = mail.Send(c.Request.Context(), mail.Message{Subject: "Hi " + u.Name})
-		return c.JSON(map[string]any{"name": u.Name})
+		_ = fm.Send(req.Context(), mail.Message{Subject: "Hi " + u.Name})
+		return rapide.JSON(w, http.StatusOK, map[string]any{"name": u.Name})
 	})
 
 	// Unauthenticated -> 401
 	testkit.New(t, r).Get("/me").AssertUnauthorized()
 
-	// ActingAs -> 200 + mail.Send captured by FakeMail
+	// ActingAs -> 200 + mail captured by FakeMailer
 	resp := testkit.New(t, r).
 		ActingAs(testActor{Name: "Ada"}).
 		Get("/me").
@@ -57,5 +58,4 @@ func TestSuiteActingAsAndFakeMail(t *testing.T) {
 	if !clk.Now().Equal(base.Add(2 * time.Hour)) {
 		t.Fatalf("expected +2h, got %v", clk.Now())
 	}
-	_ = context.Background()
 }

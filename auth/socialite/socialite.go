@@ -12,11 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rapide-go/rapide/config"
-	"github.com/rapide-go/rapide/container"
-	"github.com/rapide-go/rapide/foundation"
 	httpclient "github.com/rapide-go/rapide/http/client"
-	"github.com/rapide-go/rapide/support/manager"
 )
 
 // User is the normalized OAuth2 user profile returned by any Socialite provider.
@@ -41,58 +37,6 @@ type Provider struct {
 	Scopes       []string
 	HTTPClient   *http.Client
 	ParseUser    func(raw map[string]any) User
-}
-
-// Manager returns the multi-provider *manager.Manager[*Provider] bound in the container.
-func Manager() *manager.Manager[*Provider] {
-	return container.Use[*manager.Manager[*Provider]]()
-}
-
-// Driver resolves a named OAuth provider (e.g. socialite.Driver("github")).
-func Driver(name string) *Provider {
-	return Manager().Must(name)
-}
-
-// Extend registers a custom OAuth provider factory under name.
-func Extend(name string, fn manager.Factory[*Provider]) {
-	Manager().Extend(name, fn)
-}
-
-// ServiceProvider binds named Socialite OAuth providers into the Rapide container.
-type ServiceProvider struct {
-	foundation.BaseProvider
-	Drivers map[string]*Provider
-}
-
-func (sp ServiceProvider) Register(app *foundation.App) error {
-	m := manager.New[*Provider]()
-	// Auto-register any OAuth drivers configured in config/services.go (or env).
-	if id := config.Get("services.github_client_id", ""); id != "" {
-		m.Set("github", GitHub(
-			id,
-			config.Get("services.github_client_secret", ""),
-			config.Get("services.github_redirect_uri", ""),
-		))
-	}
-	if id := config.Get("services.google_client_id", ""); id != "" {
-		m.Set("google", Google(
-			id,
-			config.Get("services.google_client_secret", ""),
-			config.Get("services.google_redirect_uri", ""),
-		))
-	}
-	if id := config.Get("services.discord_client_id", ""); id != "" {
-		m.Set("discord", Discord(
-			id,
-			config.Get("services.discord_client_secret", ""),
-			config.Get("services.discord_redirect_uri", ""),
-		))
-	}
-	for name, drv := range sp.Drivers {
-		m.Set(name, drv)
-	}
-	container.Bind[*manager.Manager[*Provider]](app.Container, m)
-	return nil
 }
 
 // GenerateState returns a cryptographically random OAuth2 CSRF state token.

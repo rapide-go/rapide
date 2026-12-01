@@ -1,16 +1,18 @@
 package typegen
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
+	"github.com/rapide-go/rapide"
 )
 
 type createPostReq struct {
@@ -26,11 +28,11 @@ type postResp struct {
 }
 
 func TestGenerateTypesAndRoutes(t *testing.T) {
-	r := router.New()
-	r.Get("/posts/{slug}", func(c *ctx.Ctx) error { return nil }).SetName("blog.show")
-	r.PostTyped("/api/posts", func(c *ctx.Ctx, in createPostReq) (postResp, error) {
+	r := rapide.NewRouter()
+	r.Get("/posts/{slug}", func(_ http.ResponseWriter, _ *http.Request) error { return nil }).Name("blog.show")
+	rapide.RegisterJSON(r, http.MethodPost, "/api/posts", func(_ context.Context, in createPostReq) (postResp, error) {
 		return postResp{ID: 1, Title: in.Title}, nil
-	}).SetName("posts.store")
+	}).Name("posts.store")
 
 	dir := t.TempDir()
 	if err := Generate(r, dir); err != nil {
@@ -90,10 +92,12 @@ type cyclicNode struct {
 }
 
 func TestHardeningEdgeCases(t *testing.T) {
-	r := router.New()
-	r.Get("/old/{default}", func(c *ctx.Ctx) error { return nil }).SetName("dup.route")
-	r.Get("/new/{default}", func(c *ctx.Ctx) error { return nil }).SetName("dup.route")
-	r.GetTyped("/api/node", func(c *ctx.Ctx) (cyclicNode, error) { return cyclicNode{}, nil }).SetName("node.show")
+	r := rapide.NewRouter()
+	r.Get("/old/{default}", func(_ http.ResponseWriter, _ *http.Request) error { return nil }).Name("dup.route")
+	r.Get("/new/{default}", func(_ http.ResponseWriter, _ *http.Request) error { return nil }).Name("dup.route")
+	r.Get("/api/node", func(_ http.ResponseWriter, _ *http.Request) error { return nil }).
+		Name("node.show").
+		Types(nil, reflect.TypeFor[cyclicNode]())
 
 	typesTS := GenerateTypes(r.Routes())
 	if !strings.Contains(typesTS, "raw: unknown;") {

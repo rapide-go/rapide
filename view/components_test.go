@@ -6,7 +6,6 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/rapide-go/rapide/http/ctx"
 	"github.com/rapide-go/rapide/view"
 )
 
@@ -35,9 +34,8 @@ func TestBladeComponentsSlotsAndPropsValidation(t *testing.T) {
 
 	req := httptest.NewRequest("GET", "/", nil)
 	rec := httptest.NewRecorder()
-	c := ctx.New(rec, req)
 
-	if err := eng.Render(c, "home.html", map[string]any{"Heading": "Hello", "Author": "Ada"}); err != nil {
+	if err := eng.Render(rec, req, "home.html", map[string]any{"Heading": "Hello", "Author": "Ada"}); err != nil {
 		t.Fatalf("Render home.html failed: %v", err)
 	}
 	body := rec.Body.String()
@@ -49,7 +47,7 @@ func TestBladeComponentsSlotsAndPropsValidation(t *testing.T) {
 
 	// Enum validation should fail loudly.
 	rec2 := httptest.NewRecorder()
-	if err := eng.Render(ctx.New(rec2, req), "bad_enum.html", nil); err == nil {
+	if err := eng.Render(rec2, req, "bad_enum.html", nil); err == nil {
 		t.Fatalf("expected enum validation error for variant=invalid, got nil")
 	}
 }

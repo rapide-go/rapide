@@ -6,9 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapide-go/rapide/container"
 	"github.com/rapide-go/rapide/mail"
-	"github.com/rapide-go/rapide/support/manager"
 )
 
 // Clock provides controllable time for tests (Rapide Carbon::setTestNow / travel()).
@@ -79,28 +77,7 @@ func (f *FakeMailer) AssertNothingSent(t testing.TB) {
 	f.AssertSentCount(t, 0)
 }
 
-// FakeMail swaps the global mail.Mailer and mail.Manager() in container.Default with a *FakeMailer
-// (Rapide Mail::fake() equivalent) and restores previous bindings automatically on t.Cleanup.
-func FakeMail(t testing.TB) *FakeMailer {
-	t.Helper()
-	fm := &FakeMailer{}
-
-	prevMailer, hadMailer := container.TryUse[mail.Mailer]()
-	prevMgr, hadMgr := container.TryUse[*manager.Manager[mail.Mailer]]()
-
-	mgr := manager.New[mail.Mailer]()
-	mgr.Set("fake", fm).SetDefault("fake")
-
-	container.Register[mail.Mailer](fm)
-	container.Register[*manager.Manager[mail.Mailer]](mgr)
-
-	t.Cleanup(func() {
-		if hadMailer == nil {
-			container.Register[mail.Mailer](prevMailer)
-		}
-		if hadMgr == nil {
-			container.Register[*manager.Manager[mail.Mailer]](prevMgr)
-		}
-	})
-	return fm
+// NewFakeMailer creates an isolated in-memory *FakeMailer for parallel tests.
+func NewFakeMailer() *FakeMailer {
+	return &FakeMailer{}
 }

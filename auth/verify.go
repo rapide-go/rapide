@@ -6,13 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	crypt "github.com/rapide-go/rapide/encryption"
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 // Verifiable is implemented by user models supporting email verification.
@@ -58,18 +57,20 @@ func VerifyEmailLink(rawURL, expectedEmail, secret string) error {
 
 // Verified creates a middleware ensuring the authenticated user implements Verifiable
 // and has verified their email.
-func Verified() router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			raw, ok := userKey.Get(c.Request.Context())
-			if !ok || raw == nil {
-				return ctx.Unauthorized("unauthenticated")
+func Verified() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw := r.Context().Value(ctxKeyUser{})
+			if raw == nil {
+				writeJSONError(w, http.StatusUnauthorized, "unauthenticated")
+				return
 			}
 			u, ok := raw.(Verifiable)
 			if !ok || !u.HasVerifiedEmail() {
-				return ctx.Forbidden("email address is not verified")
+				writeJSONError(w, http.StatusForbidden, "email address is not verified")
+				return
 			}
-			return next(c)
-		}
+			next.ServeHTTP(w, r)
+		})
 	}
 }

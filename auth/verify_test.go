@@ -6,9 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rapide-go/rapide"
 	"github.com/rapide-go/rapide/auth"
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 type verifiableUser struct {
@@ -18,6 +17,8 @@ type verifiableUser struct {
 func (u verifiableUser) HasVerifiedEmail() bool { return u.verified }
 
 func TestEmailVerificationAndMiddleware(t *testing.T) {
+	t.Parallel()
+
 	link, err := auth.VerificationURL("https://rapide.test", 42, "Ada@Example.com", "secret-key", time.Hour)
 	if err != nil {
 		t.Fatalf("VerificationURL error: %v", err)
@@ -29,14 +30,14 @@ func TestEmailVerificationAndMiddleware(t *testing.T) {
 		t.Fatal("expected email hash mismatch error")
 	}
 
-	r := router.New()
-	r.Get("/secret", func(c *ctx.Ctx) error {
-		return c.Text("ok")
-	}, func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			auth.SetUser(c, verifiableUser{verified: c.Query("v") == "1"})
-			return next(c)
-		}
+	r := rapide.NewRouter()
+	r.Get("/secret", func(w http.ResponseWriter, _ *http.Request) error {
+		return rapide.Text(w, http.StatusOK, "ok")
+	}, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			ctx := auth.WithUser(req.Context(), verifiableUser{verified: req.URL.Query().Get("v") == "1"})
+			next.ServeHTTP(w, req.WithContext(ctx))
+		})
 	}, auth.Verified())
 
 	rec1 := httptest.NewRecorder()

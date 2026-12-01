@@ -1,66 +1,76 @@
 package sanctum
 
 import (
+	"context"
+	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/rapide-go/rapide/auth"
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
-	"github.com/rapide-go/rapide/support/ctxkey"
 )
 
-var tokenKey = ctxkey.New[*AccessToken]()
+type ctxKeyToken struct{}
 
 // Middleware authenticates `Authorization: Bearer <token>` requests via Manager,
-// loads typed user U, and attaches both U and *AccessToken to the request context.
-func Middleware[U any](m *Manager, loader func(userID string) (U, error)) router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			hdr := c.Header("Authorization")
+// loads typed user U, and attaches both U and *AccessToken to r.Context().
+func Middleware[U any](m *Manager, loader func(ctx context.Context, userID string) (U, error)) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hdr := r.Header.Get("Authorization")
 			raw, ok := strings.CutPrefix(hdr, "Bearer ")
 			if !ok || strings.TrimSpace(raw) == "" {
-				return ctx.Unauthorized("missing bearer token")
+				writeError(w, http.StatusUnauthorized, "missing bearer token")
+				return
 			}
-			tok, err := m.Verify(c.Request.Context(), raw)
+			tok, err := m.Verify(r.Context(), raw)
 			if err != nil {
-				return ctx.Unauthorized("invalid or expired token")
+				writeError(w, http.StatusUnauthorized, "invalid or expired token")
+				return
 			}
-			user, err := loader(tok.UserID)
+			user, err := loader(r.Context(), tok.UserID)
 			if err != nil {
-				return ctx.Unauthorized("unauthenticated")
+				writeError(w, http.StatusUnauthorized, "unauthenticated")
+				return
 			}
-			auth.SetUser(c, user)
-			c.Request = c.Request.WithContext(tokenKey.With(c.Request.Context(), tok))
-			return next(c)
-		}
+			ctx := auth.WithUser(r.Context(), user)
+			ctx = context.WithValue(ctx, ctxKeyToken{}, tok)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
 	}
 }
 
-// CurrentToken returns the authenticated *AccessToken from the request context.
-func CurrentToken(c *ctx.Ctx) *AccessToken {
-	if c == nil || c.Request == nil {
+// TokenFromContext returns the authenticated *AccessToken from ctx.
+func TokenFromContext(ctx context.Context) *AccessToken {
+	if ctx == nil {
 		return nil
 	}
-	tok, _ := tokenKey.Get(c.Request.Context())
+	tok, _ := ctx.Value(ctxKeyToken{}).(*AccessToken)
 	return tok
 }
 
-// TokenCan reports whether the current request's Sanctum token has ability.
-func TokenCan(c *ctx.Ctx, ability string) bool {
-	return CurrentToken(c).Can(ability)
+// TokenCan reports whether the request's Sanctum token has ability.
+func TokenCan(ctx context.Context, ability string) bool {
+	return TokenFromContext(ctx).Can(ability)
 }
 
 // RequireAbility rejects requests whose Sanctum token lacks any of the given abilities.
-func RequireAbility(abilities ...string) router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			tok := CurrentToken(c)
+func RequireAbility(abilities ...string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tok := TokenFromContext(r.Context())
 			for _, ab := range abilities {
 				if !tok.Can(ab) {
-					return ctx.Forbidden("token missing ability: " + ab)
+					writeError(w, http.StatusForbidden, "token missing ability: "+ab)
+					return
 				}
 			}
-			return next(c)
-		}
+			next.ServeHTTP(w, r)
+		})
 	}
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"status":` + strconv.Itoa(status) + `,"error":` + strconv.Quote(msg) + `}`))
 }

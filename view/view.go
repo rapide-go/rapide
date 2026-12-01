@@ -6,11 +6,9 @@ import (
 	"html/template"
 	"io/fs"
 	"maps"
+	"net/http"
 	"strings"
 	"sync"
-
-	"github.com/rapide-go/rapide/container"
-	"github.com/rapide-go/rapide/http/ctx"
 )
 
 var bufPool = sync.Pool{
@@ -70,7 +68,7 @@ func (e *Engine) mergedFuncs() template.FuncMap {
 }
 
 // Render executes template name (or "namespace::path/to/view.html") with shared data & composers.
-func (e *Engine) Render(c *ctx.Ctx, name string, data any) error {
+func (e *Engine) Render(w http.ResponseWriter, r *http.Request, name string, data any) error {
 	var (
 		tpl     *template.Template
 		err     error
@@ -92,7 +90,7 @@ func (e *Engine) Render(c *ctx.Ctx, name string, data any) error {
 		}
 	}
 
-	resolvedData := prepareData(c, name, data)
+	resolvedData := prepareData(r, name, data)
 
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
@@ -101,22 +99,15 @@ func (e *Engine) Render(c *ctx.Ctx, name string, data any) error {
 	if err := tpl.ExecuteTemplate(buf, tplName, resolvedData); err != nil {
 		return fmt.Errorf("view: render %q: %w", name, err)
 	}
-	return c.HTML(append([]byte(nil), buf.Bytes()...))
-}
-
-// View returns the active *Engine bound in the global container.
-func View() *Engine {
-	return container.Use[*Engine]()
-}
-
-// Render renders a template using the container-bound view *Engine.
-func Render(c *ctx.Ctx, name string, data any) error {
-	return View().Render(c, name, data)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, err = w.Write(buf.Bytes())
+	return err
 }
 
 // IsHTMX reports whether the request was initiated by HTMX (`HX-Request: true`).
-func IsHTMX(c *ctx.Ctx) bool {
-	return strings.EqualFold(c.Header("HX-Request"), "true")
+func IsHTMX(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("HX-Request"), "true")
 }
 
 // TypedView binds a template name to a compile-time checked Go data struct T.
@@ -129,7 +120,7 @@ func Define[T any](name string) TypedView[T] {
 	return TypedView[T]{Name: name}
 }
 
-// Render executes the TypedView with strongly-typed data T.
-func (tv TypedView[T]) Render(c *ctx.Ctx, data T) error {
-	return Render(c, tv.Name, data)
+// Render executes the TypedView on eng with strongly-typed data T.
+func (tv TypedView[T]) Render(eng *Engine, w http.ResponseWriter, r *http.Request, data T) error {
+	return eng.Render(w, r, tv.Name, data)
 }

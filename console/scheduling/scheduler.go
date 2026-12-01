@@ -3,18 +3,16 @@ package schedule
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
-
-	"github.com/rapide-go/rapide/container"
-	"github.com/rapide-go/rapide/foundation"
-	applog "github.com/rapide-go/rapide/log"
 )
 
-// Scheduler runs recurring tasks in-process inside the single Go binary (no system crontab needed).
+// Scheduler runs recurring tasks in-process inside the single Go binary.
 type Scheduler struct {
 	mu      sync.Mutex
+	logger  *slog.Logger
 	tasks   []*Task
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
@@ -22,8 +20,12 @@ type Scheduler struct {
 }
 
 // New creates a new Scheduler.
-func New() *Scheduler {
-	return &Scheduler{}
+func New(logger ...*slog.Logger) *Scheduler {
+	l := slog.Default()
+	if len(logger) > 0 && logger[0] != nil {
+		l = logger[0]
+	}
+	return &Scheduler{logger: l}
 }
 
 // Call registers a recurring task function. Default interval is 1 minute unless chained.
@@ -40,7 +42,7 @@ func (s *Scheduler) Call(fn func(ctx context.Context) error) *Task {
 	return t
 }
 
-// TaskInfo summarizes a scheduled task for `schedule:list`.
+// TaskInfo summarizes a scheduled task for inspection.
 type TaskInfo struct {
 	Name      string
 	Interval  time.Duration
@@ -62,6 +64,14 @@ func (s *Scheduler) Tasks() []TaskInfo {
 		}
 	}
 	return out
+}
+
+// Run starts the scheduler and blocks until ctx is cancelled, then waits for active tasks.
+// Designed for rapide.WithBackground("scheduler", sched.Run).
+func (s *Scheduler) Run(ctx context.Context) error {
+	s.Start(ctx)
+	<-ctx.Done()
+	return s.Stop(context.Background())
 }
 
 // Start launches the scheduler ticker loop in a background goroutine.
@@ -101,7 +111,7 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 		if !now.Before(t.nextRun) {
 			t.advance(now)
 			if t.noOverlap && !t.running.CompareAndSwap(false, true) {
-				applog.Warn("schedule: skipping overlapping run", "task", t.name)
+				s.logger.Warn("schedule: skipping overlapping run", "task", t.name)
 				continue
 			}
 			due = append(due, t)
@@ -124,11 +134,11 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 func (s *Scheduler) runSafe(ctx context.Context, task *Task) {
 	defer func() {
 		if r := recover(); r != nil {
-			applog.Error("schedule: task panicked", "task", task.name, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			s.logger.Error("schedule: task panicked", "task", task.name, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 		}
 	}()
 	if err := task.fn(ctx); err != nil {
-		applog.Error("schedule: task failed", "task", task.name, "error", err)
+		s.logger.Error("schedule: task failed", "task", task.name, "error", err)
 	}
 }
 
@@ -155,30 +165,4 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// Schedule is the facade accessor returning the active *Scheduler from the container.
-func Schedule() *Scheduler {
-	return container.Use[*Scheduler]()
-}
-
-// Provider binds and runs the in-process Scheduler tied to the App lifecycle.
-type Provider struct {
-	foundation.BaseProvider
-	Configure func(s *Scheduler)
-}
-
-func (p Provider) Register(app *foundation.App) error {
-	container.Bind[*Scheduler](app.Container, New())
-	return nil
-}
-
-func (p Provider) Boot(app *foundation.App) error {
-	s := container.Resolve[*Scheduler](app.Container)
-	if p.Configure != nil {
-		p.Configure(s)
-	}
-	s.Start(context.Background())
-	app.OnShutdown(s.Stop)
-	return nil
 }

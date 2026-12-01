@@ -1,28 +1,28 @@
 package inertia
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rapide-go/rapide"
 	broadcast "github.com/rapide-go/rapide/broadcasting"
-	"github.com/rapide-go/rapide/events"
-	"github.com/rapide-go/rapide/http/ctx"
 )
 
-type postCreatedEvent struct {
-	ID int
-}
+func TestNotifyLiveBroadcastsInvalidation(t *testing.T) {
+	t.Parallel()
 
-func TestLiveOnEventBroadcastsInvalidation(t *testing.T) {
-	ch, unsub := broadcast.Default.Subscribe(liveChannelPrefix + "dashboard")
+	hub := broadcast.NewHub()
+	ch, unsub := hub.Subscribe(liveChannelPrefix + "dashboard")
 	defer unsub()
 
-	LiveOnEvent[postCreatedEvent]("dashboard", "post.created")
-	events.Dispatch(postCreatedEvent{ID: 7})
+	if err := NotifyLive(hub, "dashboard", "post.created"); err != nil {
+		t.Fatal(err)
+	}
 
 	select {
 	case msg := <-ch:
@@ -42,6 +42,8 @@ func TestLiveOnEventBroadcastsInvalidation(t *testing.T) {
 }
 
 func TestParseLiveChannelsCapsAndDeduplicates(t *testing.T) {
+	t.Parallel()
+
 	got := parseLiveChannels("blog, dashboard, blog, bad\r\nch, ../evil, stats")
 	if len(got) != 3 || got[0] != "blog" || got[1] != "dashboard" || got[2] != "stats" {
 		t.Fatalf("unexpected parsed channels: %#v", got)
@@ -52,23 +54,25 @@ func TestParseLiveChannelsCapsAndDeduplicates(t *testing.T) {
 }
 
 func TestLiveChannelAuthorizationFailClosed(t *testing.T) {
-	handler := LiveHandlerOn(broadcast.NewHub())
+	t.Parallel()
+
+	reg := NewLiveRegistry()
+	handler := LiveHandler(broadcast.NewHub(), reg)
 
 	// Private channel without authorizer -> 403 Forbidden
-	c := ctx.New(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/_inertia/live?channels=private.secret", nil))
-	err := handler(c)
-	httpErr, ok := err.(*ctx.HTTPError)
-	if !ok || httpErr.Code != http.StatusForbidden {
+	err := handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/_inertia/live?channels=private.secret", nil))
+	var httpErr *rapide.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusForbidden {
 		t.Fatalf("expected 403 for unauthorized private channel, got %v", err)
 	}
 
 	// Register wildcard authorizer that checks header
-	AuthorizeLive("private.team.*", func(c *ctx.Ctx, _ string) bool {
-		return c.Header("X-Allow") == "1"
+	reg.Authorize("private.team.*", func(r *http.Request, _ string) bool {
+		return r.Header.Get("X-Allow") == "1"
 	})
 
-	cDenied := ctx.New(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/_inertia/live?channels=private.team.42", nil))
-	if err := handler(cDenied); err == nil {
+	err = handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/_inertia/live?channels=private.team.42", nil))
+	if err == nil {
 		t.Fatal("expected 403 when authorizer returns false")
 	}
 
@@ -83,10 +87,8 @@ func TestLiveChannelAuthorizationFailClosed(t *testing.T) {
 
 	reqAllowed := httptest.NewRequest(http.MethodGet, "/_inertia/live?channels=private.team.42", nil)
 	reqAllowed.Header.Set("X-Allow", "1")
-	cSat := ctx.New(httptest.NewRecorder(), reqAllowed)
-	err = handler(cSat)
-	httpErr, ok = err.(*ctx.HTTPError)
-	if !ok || httpErr.Code != http.StatusServiceUnavailable {
+	err = handler(httptest.NewRecorder(), reqAllowed)
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when saturated, got %v", err)
 	}
 }

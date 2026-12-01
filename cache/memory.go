@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -25,23 +26,23 @@ func NewMemory() *Memory {
 	}
 }
 
-// StartJanitor periodically purges expired keys to prevent unbounded memory growth.
-func (m *Memory) StartJanitor(interval time.Duration) {
+// RunJanitor periodically purges expired keys until ctx is cancelled.
+func (m *Memory) RunJanitor(ctx context.Context, interval time.Duration) error {
 	if interval <= 0 {
 		interval = time.Minute
 	}
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				m.Sweep()
-			case <-m.stopCh:
-				return
-			}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-m.stopCh:
+			return nil
+		case <-ticker.C:
+			m.Sweep()
 		}
-	}()
+	}
 }
 
 // Sweep removes all currently expired entries.
@@ -56,7 +57,7 @@ func (m *Memory) Sweep() {
 	m.mu.Unlock()
 }
 
-// Close stops the background janitor goroutine and satisfies io.Closer.
+// Close stops the background janitor and satisfies io.Closer.
 func (m *Memory) Close() error {
 	m.stopped.Do(func() {
 		close(m.stopCh)
@@ -64,7 +65,7 @@ func (m *Memory) Close() error {
 	return nil
 }
 
-func (m *Memory) Get(key string) (any, bool) {
+func (m *Memory) Get(ctx context.Context, key string) (any, bool) {
 	m.mu.RLock()
 	it, ok := m.data[key]
 	m.mu.RUnlock()
@@ -72,13 +73,13 @@ func (m *Memory) Get(key string) (any, bool) {
 		return nil, false
 	}
 	if !it.expiresAt.IsZero() && time.Now().After(it.expiresAt) {
-		m.Forget(key)
+		_ = m.Delete(ctx, key)
 		return nil, false
 	}
 	return it.value, true
 }
 
-func (m *Memory) Put(key string, value any, ttl time.Duration) {
+func (m *Memory) Put(_ context.Context, key string, value any, ttl time.Duration) error {
 	var exp time.Time
 	if ttl > 0 {
 		exp = time.Now().Add(ttl)
@@ -86,10 +87,11 @@ func (m *Memory) Put(key string, value any, ttl time.Duration) {
 	m.mu.Lock()
 	m.data[key] = item{value: value, expiresAt: exp}
 	m.mu.Unlock()
+	return nil
 }
 
 // Touch extends key's expiration in place without copying or decoding the value.
-func (m *Memory) Touch(key string, ttl time.Duration) bool {
+func (m *Memory) Touch(_ context.Context, key string, ttl time.Duration) bool {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -110,14 +112,16 @@ func (m *Memory) Touch(key string, ttl time.Duration) bool {
 	return true
 }
 
-func (m *Memory) Forget(key string) {
+func (m *Memory) Delete(_ context.Context, key string) error {
 	m.mu.Lock()
 	delete(m.data, key)
 	m.mu.Unlock()
+	return nil
 }
 
-func (m *Memory) Flush() {
+func (m *Memory) Flush(_ context.Context) error {
 	m.mu.Lock()
 	m.data = make(map[string]item)
 	m.mu.Unlock()
+	return nil
 }

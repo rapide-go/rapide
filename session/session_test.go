@@ -6,32 +6,34 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
+	"github.com/rapide-go/rapide"
 	"github.com/rapide-go/rapide/session"
 )
 
 func TestSessionRegeneratePreventsFixation(t *testing.T) {
+	t.Parallel()
+
 	store := session.NewMemoryStore()
-	r := router.New()
+	r := rapide.NewRouter()
 	r.Use(session.MiddlewareWithStore("sid", time.Hour, store))
 
-	r.Get("/init", func(c *ctx.Ctx) error {
-		session.Current(c).Set("pre", "1")
-		return c.Text(session.Current(c).ID)
+	r.Get("/init", func(w http.ResponseWriter, req *http.Request) error {
+		s := session.FromContext(req.Context())
+		s.Set("pre", "1")
+		return rapide.Text(w, http.StatusOK, s.ID)
 	})
-	r.Post("/login", func(c *ctx.Ctx) error {
-		s := session.Current(c)
+	r.Post("/login", func(w http.ResponseWriter, req *http.Request) error {
+		s := session.FromContext(req.Context())
 		s.Regenerate()
 		s.Set("user", "ada")
-		return c.Text(s.ID)
+		return rapide.Text(w, http.StatusOK, s.ID)
 	})
-	r.Get("/check", func(c *ctx.Ctx) error {
-		u, _ := session.Current(c).Get("user")
+	r.Get("/check", func(w http.ResponseWriter, req *http.Request) error {
+		u, _ := session.FromContext(req.Context()).Get("user")
 		if u == nil {
-			return c.Status(http.StatusUnauthorized).Text("no")
+			return rapide.Text(w, http.StatusUnauthorized, "no")
 		}
-		return c.Text(u.(string))
+		return rapide.Text(w, http.StatusOK, u.(string))
 	})
 
 	// 1. Establish initial session

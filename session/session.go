@@ -1,17 +1,29 @@
 package session
 
 import (
+	"context"
 	"maps"
 	"sync"
 	"time"
-
-	"github.com/rapide-go/rapide/http/ctx"
-	"github.com/rapide-go/rapide/support/ctxkey"
 )
 
-var sessionKey = ctxkey.New[*Session]()
+type ctxKeySession struct{}
 
-// Session stores per-user state and one-time flash messages for web/HTMX/Inertia routes.
+// WithContext returns a child context carrying sess.
+func WithContext(ctx context.Context, sess *Session) context.Context {
+	return context.WithValue(ctx, ctxKeySession{}, sess)
+}
+
+// FromContext retrieves the active *Session from ctx, or nil if none.
+func FromContext(ctx context.Context) *Session {
+	if ctx == nil {
+		return nil
+	}
+	sess, _ := ctx.Value(ctxKeySession{}).(*Session)
+	return sess
+}
+
+// Session stores per-user state and one-time flash messages for web/Inertia routes.
 type Session struct {
 	ID          string
 	mu          sync.RWMutex
@@ -21,8 +33,7 @@ type Session struct {
 	onRotate    func(newID string)
 }
 
-// Regenerate rotates the session ID and CSRF token to prevent session fixation attacks
-// (called automatically by auth.Login).
+// Regenerate rotates the session ID and CSRF token to prevent session fixation attacks.
 func (s *Session) Regenerate() {
 	s.mu.Lock()
 	if s.rotatedFrom == "" {
@@ -38,7 +49,7 @@ func (s *Session) Regenerate() {
 	}
 }
 
-// Invalidate clears all session data and rotates the session ID (called automatically by auth.Logout).
+// Invalidate clears all session data and rotates the session ID.
 func (s *Session) Invalidate() {
 	s.mu.Lock()
 	if s.rotatedFrom == "" {
@@ -123,13 +134,4 @@ func (s *Session) CSRFToken() string {
 	tok := randomHex(24)
 	s.Set("_csrf", tok)
 	return tok
-}
-
-// Current retrieves the active *Session from the request context.
-func Current(c *ctx.Ctx) *Session {
-	if c == nil || c.Request == nil {
-		return nil
-	}
-	sess, _ := sessionKey.Get(c.Request.Context())
-	return sess
 }

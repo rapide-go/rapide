@@ -3,16 +3,16 @@ package queue
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/rapide-go/rapide/database/dialect"
-	"github.com/rapide-go/rapide/database/query"
 	"github.com/rapide-go/rapide/database/schema"
 )
 
-// StoredJob is the persistent ORM model backing the `jobs` table.
+// StoredJob represents a row in `jobs`.
 type StoredJob struct {
 	ID          int64  `db:"id"`
 	Queue       string `db:"queue"`
@@ -24,9 +24,7 @@ type StoredJob struct {
 	CreatedAt   int64  `db:"created_at"`
 }
 
-func (StoredJob) TableName() string { return "jobs" }
-
-// FailedJob is the persistent ORM model backing the `failed_jobs` dead-letter table.
+// FailedJob represents a row in `failed_jobs`.
 type FailedJob struct {
 	ID       int64  `db:"id"`
 	Queue    string `db:"queue"`
@@ -36,10 +34,7 @@ type FailedJob struct {
 	FailedAt int64  `db:"failed_at"`
 }
 
-func (FailedJob) TableName() string { return "failed_jobs" }
-
-// SQLStore provides a persistent SQL-backed queue with delayed jobs and `failed_jobs`,
-// built on Rapide's database/schema and database/query ORM.
+// SQLStore provides a persistent SQL-backed queue with delayed jobs and `failed_jobs`.
 type SQLStore struct {
 	db      *sql.DB
 	dialect dialect.Dialect
@@ -51,7 +46,7 @@ type SQLStore struct {
 // NewSQLStore ensures `jobs` and `failed_jobs` exist via database/schema and returns a SQLStore.
 func NewSQLStore(db *sql.DB, d dialect.Dialect) (*SQLStore, error) {
 	if d == nil {
-		d = query.DefaultDialect
+		d = dialect.SQLite{}
 	}
 	sb := schema.NewBuilder(db, d)
 	if err := sb.Create("jobs", func(t *schema.Table) {
@@ -83,14 +78,6 @@ func NewSQLStore(db *sql.DB, d dialect.Dialect) (*SQLStore, error) {
 	}, nil
 }
 
-func (s *SQLStore) jobs(c context.Context) *query.Builder[StoredJob] {
-	return query.QueryOn[StoredJob](s.db).WithContext(c).WithDialect(s.dialect)
-}
-
-func (s *SQLStore) failed(c context.Context) *query.Builder[FailedJob] {
-	return query.QueryOn[FailedJob](s.db).WithContext(c).WithDialect(s.dialect)
-}
-
 // Handle binds a typed JSON payload handler to a persistent job name (Go 1.27 generic method).
 func (s *SQLStore) Handle[P any](name string, fn func(ctx context.Context, payload P) error) {
 	s.mu.Lock()
@@ -106,7 +93,7 @@ func (s *SQLStore) Handle[P any](name string, fn func(ctx context.Context, paylo
 	s.mu.Unlock()
 }
 
-// RegisterHandler delegates to s.Handle (kept for backwards compatibility).
+// RegisterHandler delegates to s.Handle.
 func RegisterHandler[P any](s *SQLStore, name string, fn func(ctx context.Context, payload P) error) {
 	s.Handle(name, fn)
 }
@@ -129,13 +116,11 @@ func (s *SQLStore) PushAfter(ctx context.Context, delay time.Duration, queueName
 		return err
 	}
 	now := time.Now().UTC()
-	_, err = s.jobs(ctx).Create(StoredJob{
-		Queue:       queueName,
-		Name:        name,
-		Payload:     string(raw),
-		MaxAttempts: maxAttempts,
-		AvailableAt: now.Add(delay).Unix(),
-		CreatedAt:   now.Unix(),
-	})
+	q := fmt.Sprintf(
+		"INSERT INTO jobs (queue, name, payload, attempts, max_attempts, available_at, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+		s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3),
+		s.dialect.Placeholder(4), s.dialect.Placeholder(5), s.dialect.Placeholder(6), s.dialect.Placeholder(7),
+	)
+	_, err = s.db.ExecContext(ctx, q, queueName, name, string(raw), 0, maxAttempts, now.Add(delay).Unix(), now.Unix())
 	return err
 }

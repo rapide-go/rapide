@@ -5,15 +5,18 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/rapide-go/rapide/http/ctx"
+	"github.com/rapide-go/rapide"
 	"github.com/rapide-go/rapide/http/middleware"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 func TestSecurityHeaders(t *testing.T) {
-	r := router.New()
+	t.Parallel()
+
+	r := rapide.NewRouter()
 	r.Use(middleware.SecurityHeaders(middleware.WithCSP("default-src 'self'")))
-	r.Get("/ok", func(c *ctx.Ctx) error { return c.Text("ok") })
+	r.Get("/ok", func(w http.ResponseWriter, _ *http.Request) error {
+		return rapide.Text(w, http.StatusOK, "ok")
+	})
 
 	// Plain HTTP -> no HSTS
 	rec1 := httptest.NewRecorder()

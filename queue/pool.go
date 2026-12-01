@@ -3,11 +3,11 @@ package queue
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
 
-	applog "github.com/rapide-go/rapide/log"
 	"github.com/rapide-go/rapide/support/option"
 )
 
@@ -137,7 +137,7 @@ func (p *Pool) execute(ctx context.Context, env envelope) {
 			return
 		}
 		lastErr = err
-		applog.Error("queue: job failed", "attempt", attempt, "max_attempts", attempts, "error", err)
+		slog.Error("queue: job failed", "attempt", attempt, "max_attempts", attempts, "error", err)
 		if attempt < attempts {
 			select {
 			case <-ctx.Done():
@@ -158,7 +158,7 @@ func (p *Pool) execute(ctx context.Context, env envelope) {
 func (p *Pool) safeHandle(ctx context.Context, job Job) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			applog.Error("queue: job panicked", "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			slog.Error("queue: job panicked", "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 			err = fmt.Errorf("job panicked: %v", r)
 		}
 	}()

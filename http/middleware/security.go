@@ -1,10 +1,6 @@
 package middleware
 
-import (
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
-	"github.com/rapide-go/rapide/support/option"
-)
+import "net/http"
 
 // SecurityOptions configures HTTP security response headers.
 type SecurityOptions struct {
@@ -15,48 +11,52 @@ type SecurityOptions struct {
 	HSTSMaxAge        string
 }
 
-func WithFrameOptions(val string) option.Option[SecurityOptions] {
+func WithFrameOptions(val string) func(*SecurityOptions) {
 	return func(o *SecurityOptions) { o.FrameOptions = val }
 }
 
-func WithCSP(policy string) option.Option[SecurityOptions] {
+func WithCSP(policy string) func(*SecurityOptions) {
 	return func(o *SecurityOptions) { o.ContentSecurity = policy }
 }
 
-func WithReferrerPolicy(val string) option.Option[SecurityOptions] {
+func WithReferrerPolicy(val string) func(*SecurityOptions) {
 	return func(o *SecurityOptions) { o.ReferrerPolicy = val }
 }
 
 // SecurityHeaders attaches production-hardened HTTP security headers on every response.
 // Automatically adds HSTS when served over TLS or behind an HTTPS reverse proxy.
-func SecurityHeaders(opts ...option.Option[SecurityOptions]) router.Middleware {
+func SecurityHeaders(opts ...func(*SecurityOptions)) func(http.Handler) http.Handler {
 	cfg := SecurityOptions{
 		FrameOptions:      "DENY",
 		ReferrerPolicy:    "strict-origin-when-cross-origin",
 		PermissionsPolicy: "geolocation=(), microphone=(), camera=()",
 		HSTSMaxAge:        "max-age=31536000; includeSubDomains",
 	}
-	option.Apply(&cfg, opts...)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			c.SetHeader("X-Content-Type-Options", "nosniff")
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			if cfg.FrameOptions != "" {
-				c.SetHeader("X-Frame-Options", cfg.FrameOptions)
+				w.Header().Set("X-Frame-Options", cfg.FrameOptions)
 			}
 			if cfg.ReferrerPolicy != "" {
-				c.SetHeader("Referrer-Policy", cfg.ReferrerPolicy)
+				w.Header().Set("Referrer-Policy", cfg.ReferrerPolicy)
 			}
 			if cfg.PermissionsPolicy != "" {
-				c.SetHeader("Permissions-Policy", cfg.PermissionsPolicy)
+				w.Header().Set("Permissions-Policy", cfg.PermissionsPolicy)
 			}
 			if cfg.ContentSecurity != "" {
-				c.SetHeader("Content-Security-Policy", cfg.ContentSecurity)
+				w.Header().Set("Content-Security-Policy", cfg.ContentSecurity)
 			}
-			if cfg.HSTSMaxAge != "" && (c.Request.TLS != nil || c.Header("X-Forwarded-Proto") == "https") {
-				c.SetHeader("Strict-Transport-Security", cfg.HSTSMaxAge)
+			if cfg.HSTSMaxAge != "" && (r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https") {
+				w.Header().Set("Strict-Transport-Security", cfg.HSTSMaxAge)
 			}
-			return next(c)
-		}
+			next.ServeHTTP(w, r)
+		})
 	}
 }

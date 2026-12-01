@@ -2,53 +2,91 @@ package middleware
 
 import (
 	"fmt"
+	"log/slog"
 	"net/http"
 	"runtime/debug"
 	"time"
-
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
 )
 
-// Logger logs every incoming HTTP request with method, path, status code, bytes, and latency.
-func Logger() router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	n, err := r.ResponseWriter.Write(p)
+	r.bytes += n
+	return n, err
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+// Logger logs every incoming HTTP request with method, path, route pattern, status, bytes, and latency.
+func Logger(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
-			err := next(c)
-			if err != nil && !c.Written() {
-				c.WriteError(err)
-				err = nil
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+
+			l := logger
+			if l == nil {
+				l = LoggerFrom(r.Context())
 			}
 			attrs := []any{
-				"method", c.Request.Method,
-				"path", c.Request.URL.Path,
-				"status", c.StatusCode(),
-				"bytes", c.BytesWritten(),
+				"method", r.Method,
+				"path", r.URL.Path,
+				"pattern", r.Pattern,
+				"status", rec.status,
+				"bytes", rec.bytes,
 				"duration_ms", time.Since(start).Milliseconds(),
 			}
-			logger := LoggerFrom(c)
-			if c.StatusCode() >= 500 {
-				logger.Error("http request", attrs...)
+			if rec.status >= 500 {
+				l.ErrorContext(r.Context(), "http request", attrs...)
 			} else {
-				logger.Info("http request", attrs...)
+				l.InfoContext(r.Context(), "http request", attrs...)
 			}
-			return err
-		}
+		})
 	}
 }
 
-// Recover catches panics inside handlers and converts them into a 500 JSON response.
-func Recover() router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) (err error) {
+// Recover catches panics inside handlers, logs the stack trace, and responds with 500 JSON.
+func Recover(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer func() {
-				if r := recover(); r != nil {
-					LoggerFrom(c).Error("panic recovered", "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
-					err = ctx.Abort(http.StatusInternalServerError, "internal server error")
+				if rec := recover(); rec != nil {
+					l := logger
+					if l == nil {
+						l = LoggerFrom(r.Context())
+					}
+					l.ErrorContext(r.Context(), "panic recovered",
+						"panic", fmt.Sprint(rec),
+						"stack", string(debug.Stack()),
+					)
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"status":500,"error":"internal server error"}`))
 				}
 			}()
-			return next(c)
-		}
+			next.ServeHTTP(w, r)
+		})
 	}
+}
+
+// CSRF protects against Cross-Site Request Forgery using Go 1.25+ stdlib CrossOriginProtection
+// (Sec-Fetch-Site & Origin validation).
+func CSRF(cop *http.CrossOriginProtection) func(http.Handler) http.Handler {
+	if cop == nil {
+		cop = http.NewCrossOriginProtection()
+	}
+	return cop.Handler
 }

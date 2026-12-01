@@ -5,14 +5,11 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 const maintenanceBypassCookie = "rapide_maintenance_bypass"
 
-// MaintenanceMode controls fluent `down` / `up` maintenance mode with secret bypass.
+// MaintenanceMode controls down/up maintenance mode with secret bypass.
 type MaintenanceMode struct {
 	mu         sync.RWMutex
 	down       bool
@@ -52,10 +49,10 @@ func (m *MaintenanceMode) IsDown() bool {
 }
 
 // Middleware intercepts requests with 503 Service Unavailable while Down(),
-// allowing access via `X-Maintenance-Bypass: <secret>`, `?<secret>` / `?secret=<secret>`, or bypass cookie.
-func (m *MaintenanceMode) Middleware() router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
+// allowing access via `X-Maintenance-Bypass: <secret>`, `?secret=<secret>`, or bypass cookie.
+func (m *MaintenanceMode) Middleware() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			m.mu.RLock()
 			down := m.down
 			secret := m.secret
@@ -64,35 +61,36 @@ func (m *MaintenanceMode) Middleware() router.Middleware {
 			m.mu.RUnlock()
 
 			if !down {
-				return next(c)
+				next.ServeHTTP(w, r)
+				return
 			}
 
 			if secret != "" {
-				// Allow `?secret=<secret>` to set a bypass cookie and redirect cleanly
-				if q := c.Query("secret"); q != "" && subtle.ConstantTimeCompare([]byte(q), []byte(secret)) == 1 {
-					http.SetCookie(c.Writer, &http.Cookie{
+				if q := r.URL.Query().Get("secret"); q != "" && subtle.ConstantTimeCompare([]byte(q), []byte(secret)) == 1 {
+					http.SetCookie(w, &http.Cookie{
 						Name:     maintenanceBypassCookie,
 						Value:    secret,
 						Path:     "/",
 						HttpOnly: true,
 						SameSite: http.SameSiteLaxMode,
 					})
-					return next(c)
+					next.ServeHTTP(w, r)
+					return
 				}
-				if hdr := c.Header("X-Maintenance-Bypass"); hdr != "" && subtle.ConstantTimeCompare([]byte(hdr), []byte(secret)) == 1 {
-					return next(c)
+				if hdr := r.Header.Get("X-Maintenance-Bypass"); hdr != "" && subtle.ConstantTimeCompare([]byte(hdr), []byte(secret)) == 1 {
+					next.ServeHTTP(w, r)
+					return
 				}
-				if ck, err := c.Request.Cookie(maintenanceBypassCookie); err == nil && subtle.ConstantTimeCompare([]byte(ck.Value), []byte(secret)) == 1 {
-					return next(c)
+				if ck, err := r.Cookie(maintenanceBypassCookie); err == nil && subtle.ConstantTimeCompare([]byte(ck.Value), []byte(secret)) == 1 {
+					next.ServeHTTP(w, r)
+					return
 				}
 			}
 
 			if retry > 0 {
-				c.SetHeader("Retry-After", strconv.Itoa(retry))
+				w.Header().Set("Retry-After", strconv.Itoa(retry))
 			}
-			return c.Status(http.StatusServiceUnavailable).JSON(map[string]any{
-				"message": msg,
-			})
-		}
+			http.Error(w, msg, http.StatusServiceUnavailable)
+		})
 	}
 }

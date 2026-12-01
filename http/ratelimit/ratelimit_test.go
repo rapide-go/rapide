@@ -5,20 +5,21 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/rapide-go/rapide/http/ctx"
+	"github.com/rapide-go/rapide"
 	"github.com/rapide-go/rapide/http/ratelimit"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 func TestNamedRateLimiterMiddleware(t *testing.T) {
+	t.Parallel()
+
 	lim := ratelimit.New()
-	lim.For("login", func(c *ctx.Ctx) ratelimit.Limit {
+	lim.For("login", func(_ *http.Request) ratelimit.Limit {
 		return ratelimit.PerMinute(2).By("user@example.com")
 	})
 
-	r := router.New()
-	r.Post("/login", func(c *ctx.Ctx) error {
-		return c.JSON(map[string]string{"ok": "true"})
+	r := rapide.NewRouter()
+	r.Post("/login", func(w http.ResponseWriter, _ *http.Request) error {
+		return rapide.JSON(w, http.StatusOK, map[string]string{"ok": "true"})
 	}, lim.Middleware("login"))
 
 	for i := 1; i <= 3; i++ {

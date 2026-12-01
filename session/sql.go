@@ -3,23 +3,16 @@ package session
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/rapide-go/rapide/database/dialect"
-	"github.com/rapide-go/rapide/database/query"
 	"github.com/rapide-go/rapide/database/schema"
 )
 
-type sessionRecord struct {
-	ID        string `db:"id"`
-	Payload   string `db:"payload"`
-	ExpiresAt int64  `db:"expires_at"`
-}
-
-func (sessionRecord) TableName() string { return "sessions" }
-
-// SQLStore persists sessions in any SQL database using Rapide's schema builder and generic ORM.
+// SQLStore persists sessions in any SQL database.
 type SQLStore struct {
 	db      *sql.DB
 	dialect dialect.Dialect
@@ -29,11 +22,14 @@ type SQLStore struct {
 // NewSQLStore ensures the sessions table exists via database/schema and returns a Store.
 func NewSQLStore(db *sql.DB, d dialect.Dialect, table ...string) (*SQLStore, error) {
 	if d == nil {
-		d = query.DefaultDialect
+		d = dialect.SQLite{}
 	}
 	tbl := "sessions"
 	if len(table) > 0 && table[0] != "" {
 		tbl = table[0]
+	}
+	if err := dialect.ValidateIdentifier(tbl); err != nil {
+		return nil, err
 	}
 	err := schema.NewBuilder(db, d).Create(tbl, func(t *schema.Table) {
 		t.String("id").Unique()
@@ -46,52 +42,58 @@ func NewSQLStore(db *sql.DB, d dialect.Dialect, table ...string) (*SQLStore, err
 	return &SQLStore{db: db, dialect: d, table: tbl}, nil
 }
 
-func (s *SQLStore) q(c context.Context) *query.Builder[sessionRecord] {
-	return query.QueryOn[sessionRecord](s.db).WithContext(c).WithDialect(s.dialect).Table(s.table)
-}
-
-func (s *SQLStore) Load(c context.Context, id string) (map[string]any, time.Time, bool, error) {
-	rec, err := s.q(c).Where("id", "=", id).First()
-	if err == query.ErrNotFound {
+func (s *SQLStore) Load(ctx context.Context, id string) (map[string]any, time.Time, bool, error) {
+	q := fmt.Sprintf("SELECT payload, expires_at FROM %s WHERE id = %s",
+		s.dialect.Quote(s.table), s.dialect.Placeholder(1))
+	var (
+		payload string
+		expUnix int64
+	)
+	err := s.db.QueryRowContext(ctx, q, id).Scan(&payload, &expUnix)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, time.Time{}, false, nil
 	}
 	if err != nil {
 		return nil, time.Time{}, false, err
 	}
-	exp := time.Unix(rec.ExpiresAt, 0)
+	exp := time.Unix(expUnix, 0)
 	if time.Now().After(exp) {
-		_ = s.Delete(c, id)
+		_ = s.Delete(ctx, id)
 		return nil, time.Time{}, false, nil
 	}
 	data := make(map[string]any)
-	if rec.Payload != "" {
-		if err := json.Unmarshal([]byte(rec.Payload), &data); err != nil {
+	if payload != "" {
+		if err := json.Unmarshal([]byte(payload), &data); err != nil {
 			return nil, time.Time{}, false, err
 		}
 	}
 	return data, exp, true, nil
 }
 
-func (s *SQLStore) Save(c context.Context, id string, data map[string]any, expiresAt time.Time) error {
+func (s *SQLStore) Save(ctx context.Context, id string, data map[string]any, expiresAt time.Time) error {
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
-	_, _ = s.q(c).Where("id", "=", id).Delete()
-	_, err = s.q(c).Create(sessionRecord{
-		ID:        id,
-		Payload:   string(raw),
-		ExpiresAt: expiresAt.Unix(),
-	})
+	if err := s.Delete(ctx, id); err != nil {
+		return err
+	}
+	q := fmt.Sprintf("INSERT INTO %s (id, payload, expires_at) VALUES (%s, %s, %s)",
+		s.dialect.Quote(s.table), s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3))
+	_, err = s.db.ExecContext(ctx, q, id, string(raw), expiresAt.Unix())
 	return err
 }
 
-func (s *SQLStore) Delete(c context.Context, id string) error {
-	_, err := s.q(c).Where("id", "=", id).Delete()
+func (s *SQLStore) Delete(ctx context.Context, id string) error {
+	q := fmt.Sprintf("DELETE FROM %s WHERE id = %s",
+		s.dialect.Quote(s.table), s.dialect.Placeholder(1))
+	_, err := s.db.ExecContext(ctx, q, id)
 	return err
 }
 
-func (s *SQLStore) Sweep(c context.Context, now time.Time) error {
-	_, err := s.q(c).Where("expires_at", "<", now.Unix()).Delete()
+func (s *SQLStore) Sweep(ctx context.Context, now time.Time) error {
+	q := fmt.Sprintf("DELETE FROM %s WHERE expires_at < %s",
+		s.dialect.Quote(s.table), s.dialect.Placeholder(1))
+	_, err := s.db.ExecContext(ctx, q, now.Unix())
 	return err
 }

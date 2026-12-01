@@ -1,16 +1,17 @@
 package inertia
 
 import (
+	"encoding/json/v2"
+	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	igo "github.com/rapide-go/inertia-go"
+	"github.com/rapide-go/rapide"
 	broadcast "github.com/rapide-go/rapide/broadcasting"
-	"github.com/rapide-go/rapide/events"
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 const (
@@ -20,44 +21,51 @@ const (
 	liveKeepaliveEvery = 25 * time.Second
 )
 
-// MaxLiveConnections caps simultaneous `/_inertia/live` SSE streams to prevent goroutine/FD exhaustion.
+// MaxLiveConnections caps simultaneous `/_inertia/live` SSE streams.
 var MaxLiveConnections int64 = 256
 
-var (
-	activeLiveConns atomic.Int64
-
-	liveAuthMu  sync.RWMutex
-	liveAuthFns = map[string]LiveAuthorizer{}
-)
+var activeLiveConns atomic.Int64
 
 // LiveAuthorizer decides whether the current HTTP request may subscribe to channel.
-type LiveAuthorizer func(c *ctx.Ctx, channel string) bool
+type LiveAuthorizer func(r *http.Request, channel string) bool
 
-// AuthorizeLive registers a channel authorization callback.
-// Pattern may be an exact channel name (e.g. "private.orders") or a prefix ending in "*" (e.g. "private.user.*").
-// Any channel prefixed with "private." or "presence." is denied by default unless explicitly authorized.
-func AuthorizeLive(pattern string, fn LiveAuthorizer) {
+// LiveRegistry holds channel authorizers for Live Inertia SSE streams.
+type LiveRegistry struct {
+	mu      sync.RWMutex
+	authFns map[string]LiveAuthorizer
+}
+
+// NewLiveRegistry creates an isolated LiveRegistry.
+func NewLiveRegistry() *LiveRegistry {
+	return &LiveRegistry{authFns: make(map[string]LiveAuthorizer)}
+}
+
+// Authorize registers a channel authorization callback.
+// Any channel prefixed with "private." or "presence." is denied by default unless authorized.
+func (lr *LiveRegistry) Authorize(pattern string, fn LiveAuthorizer) {
 	if pattern == "" || fn == nil {
 		return
 	}
-	liveAuthMu.Lock()
-	liveAuthFns[pattern] = fn
-	liveAuthMu.Unlock()
+	lr.mu.Lock()
+	lr.authFns[pattern] = fn
+	lr.mu.Unlock()
 }
 
-func isChannelAuthorized(c *ctx.Ctx, ch string) bool {
-	liveAuthMu.RLock()
-	defer liveAuthMu.RUnlock()
-
-	if fn, ok := liveAuthFns[ch]; ok {
-		return fn(c, ch)
-	}
-	for pat, fn := range liveAuthFns {
-		if prefix, ok := strings.CutSuffix(pat, "*"); ok && strings.HasPrefix(ch, prefix) {
-			return fn(c, ch)
+func (lr *LiveRegistry) isAuthorized(r *http.Request, ch string) bool {
+	if lr != nil {
+		lr.mu.RLock()
+		if fn, ok := lr.authFns[ch]; ok {
+			lr.mu.RUnlock()
+			return fn(r, ch)
 		}
+		for pat, fn := range lr.authFns {
+			if prefix, ok := strings.CutSuffix(pat, "*"); ok && strings.HasPrefix(ch, prefix) {
+				lr.mu.RUnlock()
+				return fn(r, ch)
+			}
+		}
+		lr.mu.RUnlock()
 	}
-	// Fail closed for private/presence channels when no authorizer matches.
 	if strings.HasPrefix(ch, "private.") || strings.HasPrefix(ch, "presence.") {
 		return false
 	}
@@ -69,73 +77,69 @@ type livePing struct {
 	Event   string `json:"event"`
 }
 
-// Live wraps a value as an Inertia v3 Live prop that automatically reloads in connected browsers
-// whenever NotifyLive(channel, event) or LiveOnEvent[E](channel, event) fires.
+// Live wraps a value as an Inertia v3 Live prop.
 func Live[T any](value T, channel string, eventNames ...string) *igo.Prop {
 	return igo.Live(value, igo.NewLiveListener(igo.PublicChannel(channel), eventNames...))
 }
 
-// NotifyLive broadcasts a lightweight SSE invalidation ping to all connected browsers
-// listening to channel, triggering an automatic targeted Inertia partial reload.
-func NotifyLive(channel, event string) error {
-	if !isSafeChannelName(channel) || event == "" || strings.ContainsAny(event, "\r\n") {
+// NotifyLive broadcasts a lightweight SSE invalidation ping to all connected browsers on hub.
+func NotifyLive(hub *broadcast.Hub, channel, event string) error {
+	if hub == nil || !isSafeChannelName(channel) || event == "" || strings.ContainsAny(event, "\r\n") {
 		return nil
 	}
-	return broadcast.Publish(liveChannelPrefix+channel, "live", livePing{
+	return hub.PublishJSON(liveChannelPrefix+channel, "live", livePing{
 		Channel: channel,
 		Event:   event,
 	})
 }
 
-// LiveOnEvent bridges a typed Rapide domain event E directly to Live Inertia prop invalidation.
-// Whenever `events.Dispatch(E{...})` is called anywhere in the app, connected browsers
-// subscribed to `channel` automatically reload only the props listening to `eventName`.
-func LiveOnEvent[E any](channel, eventName string) {
-	events.Listen(func(_ E) {
-		_ = NotifyLive(channel, eventName)
-	})
-}
-
-// MountLive mounts the multiplexed SSE endpoint (default `/_inertia/live`) backed by Rapide's
-// in-process broadcasting Hub. Browsers connect via `?channels=dashboard,blog` (max 16 channels).
-func MountLive(r *router.Router, path ...string) {
+// MountLive mounts the multiplexed SSE endpoint (default `/_inertia/live`) on r.
+func MountLive(r *rapide.Router, hub *broadcast.Hub, authReg *LiveRegistry, path ...string) {
 	p := "/_inertia/live"
 	if len(path) > 0 && path[0] != "" {
 		p = path[0]
 	}
-	r.Get(p, LiveHandlerOn(broadcast.Default)).SetName("inertia.live")
+	r.Get(p, LiveHandler(hub, authReg)).Name("inertia.live")
 }
 
-// LiveHandlerOn returns a hardened multiplexed SSE handler subscribing to the requested `?channels=...`
-// on hub with connection capping, channel authorization, and keepalive heartbeats.
-func LiveHandlerOn(hub *broadcast.Hub) router.Handler {
-	return func(c *ctx.Ctx) error {
-		channels := parseLiveChannels(c.Query("channels"))
+// LiveHandler returns a hardened multiplexed SSE handler subscribing to `?channels=...` on hub.
+func LiveHandler(hub *broadcast.Hub, authReg *LiveRegistry) rapide.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		channels := parseLiveChannels(r.URL.Query().Get("channels"))
 		if len(channels) == 0 {
-			return ctx.Abort(400, "at least one valid channel is required")
+			return rapide.Abort(http.StatusBadRequest, "at least one valid channel is required")
 		}
 		for _, chName := range channels {
-			if !isChannelAuthorized(c, chName) {
-				return ctx.Forbidden("unauthorized live channel")
+			if !authReg.isAuthorized(r, chName) {
+				return rapide.Abort(http.StatusForbidden, "unauthorized live channel")
 			}
 		}
 
 		if MaxLiveConnections > 0 && activeLiveConns.Add(1) > MaxLiveConnections {
 			activeLiveConns.Add(-1)
-			return ctx.Abort(503, "too many active live connections")
+			return rapide.Abort(http.StatusServiceUnavailable, "too many active live connections")
 		}
 		defer activeLiveConns.Add(-1)
 
-		c.SetHeader("Cache-Control", "no-cache, no-store")
-		c.SetHeader("X-Accel-Buffering", "no")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			return rapide.Abort(http.StatusInternalServerError, "streaming unsupported")
+		}
 
-		sse := c.SSE()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache, no-store")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+
 		merged := make(chan broadcast.Message, 32)
 		var (
 			wg     sync.WaitGroup
 			unsubs = make([]func(), 0, len(channels))
 		)
 
+		ctx := r.Context()
 		for _, chName := range channels {
 			sub, unsub := hub.Subscribe(liveChannelPrefix + chName)
 			unsubs = append(unsubs, unsub)
@@ -144,7 +148,7 @@ func LiveHandlerOn(hub *broadcast.Hub) router.Handler {
 				defer wg.Done()
 				for {
 					select {
-					case <-sse.Done():
+					case <-ctx.Done():
 						return
 					case msg, ok := <-src:
 						if !ok {
@@ -152,7 +156,7 @@ func LiveHandlerOn(hub *broadcast.Hub) router.Handler {
 						}
 						select {
 						case merged <- msg:
-						case <-sse.Done():
+						case <-ctx.Done():
 							return
 						default:
 						}
@@ -171,18 +175,22 @@ func LiveHandlerOn(hub *broadcast.Hub) router.Handler {
 		ticker := time.NewTicker(liveKeepaliveEvery)
 		defer ticker.Stop()
 
+		sendSSE := func(event, data string) {
+			if event != "" {
+				fmt.Fprintf(w, "event: %s\n", event)
+			}
+			fmt.Fprintf(w, "data: %s\n\n", data)
+			flusher.Flush()
+		}
+
 		for {
 			select {
-			case <-sse.Done():
+			case <-ctx.Done():
 				return nil
 			case <-ticker.C:
-				if err := sse.Send("ping", "{}"); err != nil {
-					return nil
-				}
+				sendSSE("ping", "{}")
 			case msg := <-merged:
-				if err := sse.Send(msg.Event, string(msg.Data)); err != nil {
-					return nil
-				}
+				sendSSE(msg.Event, string(msg.Data))
 			}
 		}
 	}
@@ -222,3 +230,5 @@ func isSafeChannelName(ch string) bool {
 	}
 	return true
 }
+
+var _ = json.Marshal

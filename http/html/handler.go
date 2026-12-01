@@ -3,20 +3,23 @@ package html
 import (
 	"bytes"
 	"html/template"
+	"net/http"
 
-	"github.com/rapide-go/rapide/http/ctx"
-	"github.com/rapide-go/rapide/routing"
+	"github.com/rapide-go/rapide"
 )
 
-// Render renders a Node into a buffer and writes it as a UTF-8 HTML response through c.
-func Render(c *ctx.Ctx, node Node) error {
+// Render renders a Node into a buffer and writes it as a UTF-8 HTML response.
+func Render(w http.ResponseWriter, node Node) error {
 	var buf bytes.Buffer
 	if node != nil {
 		if err := node.Render(&buf); err != nil {
 			return err
 		}
 	}
-	return c.HTML(buf.Bytes())
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, err := w.Write(buf.Bytes())
+	return err
 }
 
 // RenderString renders a Node to an HTML string (useful for emails or embedding in templates).
@@ -36,35 +39,28 @@ func RenderHTML(node Node) (template.HTML, error) {
 	return template.HTML(s), err
 }
 
-// Page adapts a JSX-style handler `func(*ctx.Ctx) (html.Node, error)` into an Rapide router.Handler.
-func Page(fn func(*ctx.Ctx) (Node, error)) router.Handler {
-	return func(c *ctx.Ctx) error {
-		node, err := fn(c)
+// Page adapts a handler `func(*http.Request) (html.Node, error)` into a rapide.HandlerFunc.
+func Page(fn func(*http.Request) (Node, error)) rapide.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		node, err := fn(r)
 		if err != nil {
 			return err
 		}
-		if c.Written() {
-			return nil
-		}
-		return Render(c, node)
+		return Render(w, node)
 	}
 }
 
-// FormPage adapts a typed form handler `func(*ctx.Ctx, In) (html.Node, error)` into a router.Handler,
-// decoding & validating In automatically and returning an HTML fragment (ideal for HTMX forms).
-func FormPage[In any](fn func(*ctx.Ctx, In) (Node, error)) router.Handler {
-	return func(c *ctx.Ctx) error {
-		in, err := ctx.Bind[In](c)
+// FormPage adapts a typed JSON form handler into a rapide.HandlerFunc returning an HTML fragment.
+func FormPage[In any](fn func(*http.Request, In) (Node, error)) rapide.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		in, err := rapide.DecodeJSON[In](r)
 		if err != nil {
 			return err
 		}
-		node, err := fn(c, in)
+		node, err := fn(r, in)
 		if err != nil {
 			return err
 		}
-		if c.Written() {
-			return nil
-		}
-		return Render(c, node)
+		return Render(w, node)
 	}
 }

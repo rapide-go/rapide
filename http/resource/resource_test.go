@@ -1,11 +1,10 @@
 package resource_test
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"strings"
 	"testing"
 
-	"github.com/rapide-go/rapide/database/query"
 	"github.com/rapide-go/rapide/http/resource"
 )
 
@@ -31,6 +30,8 @@ func toUserDTO(u userModel) userDTO {
 }
 
 func TestResourceTransformations(t *testing.T) {
+	t.Parallel()
+
 	item := resource.Make(userModel{ID: 1, Name: "Ada", Password: "secret", IsAdmin: true}, toUserDTO)
 	raw, _ := json.Marshal(item)
 	s := string(raw)
@@ -41,14 +42,11 @@ func TestResourceTransformations(t *testing.T) {
 		t.Fatalf("expected admin badge: %s", s)
 	}
 
-	page := query.Page[userModel]{
-		Data:        []userModel{{ID: 2, Name: "Grace", IsAdmin: false}},
-		Total:       1,
-		PerPage:     15,
-		CurrentPage: 1,
-		LastPage:    1,
-	}
-	paginated := resource.FromPage(page, toUserDTO)
+	paginated := resource.FromPage(
+		[]userModel{{ID: 2, Name: "Grace", IsAdmin: false}},
+		resource.PageMeta{Total: 1, PerPage: 15, CurrentPage: 1, LastPage: 1},
+		toUserDTO,
+	)
 	if len(paginated.Data) != 1 || paginated.Data[0].Badge != nil || paginated.Meta.Total != 1 {
 		t.Fatalf("unexpected paginated resource: %+v", paginated)
 	}

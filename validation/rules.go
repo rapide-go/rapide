@@ -1,13 +1,13 @@
 package validation
 
 import (
+	"database/sql"
 	"fmt"
 	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/rapide-go/rapide/database/dialect"
-	"github.com/rapide-go/rapide/database/query"
 )
 
 // Rule is a composable validation check.
@@ -103,15 +103,25 @@ func (r InRule[T]) Validate(field string, value any) string {
 
 // UniqueRule verifies that a column value does not already exist in table.
 type UniqueRule struct {
+	db        *sql.DB
+	dialect   dialect.Dialect
 	table     string
 	column    string
 	ignoreID  any
 	ignoreCol string
 }
 
-// Unique constructs a UniqueRule for table.column.
-func Unique(table, column string) UniqueRule {
-	return UniqueRule{table: table, column: column, ignoreCol: "id"}
+// Unique constructs a UniqueRule for table.column against db.
+func Unique(db *sql.DB, table, column string) UniqueRule {
+	return UniqueRule{db: db, dialect: dialect.SQLite{}, table: table, column: column, ignoreCol: "id"}
+}
+
+// WithDialect sets the SQL dialect on UniqueRule.
+func (u UniqueRule) WithDialect(d dialect.Dialect) UniqueRule {
+	if d != nil {
+		u.dialect = d
+	}
+	return u
 }
 
 // Ignore excludes a specific record ID (useful on UPDATE forms).
@@ -124,13 +134,19 @@ func (u UniqueRule) Ignore(id any, idColumn ...string) UniqueRule {
 }
 
 func (u UniqueRule) Validate(field string, value any) string {
+	if u.db == nil {
+		return "validation database not configured"
+	}
 	if err := dialect.ValidateIdentifier(u.table); err != nil {
 		return "invalid validation table"
 	}
 	if err := dialect.ValidateIdentifier(u.column); err != nil {
 		return "invalid validation column"
 	}
-	d := query.DefaultDialect
+	d := u.dialect
+	if d == nil {
+		d = dialect.SQLite{}
+	}
 	q := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s = %s",
 		d.Quote(u.table), d.Quote(u.column), d.Placeholder(1))
 	args := []any{value}
@@ -141,7 +157,7 @@ func (u UniqueRule) Validate(field string, value any) string {
 		}
 	}
 	var count int
-	if err := query.DB().QueryRow(q, args...).Scan(&count); err == nil && count > 0 {
+	if err := u.db.QueryRow(q, args...).Scan(&count); err == nil && count > 0 {
 		return fmt.Sprintf("%s has already been taken", field)
 	}
 	return ""
@@ -149,27 +165,43 @@ func (u UniqueRule) Validate(field string, value any) string {
 
 // ExistsRule verifies that a column value exists in table.
 type ExistsRule struct {
-	table  string
-	column string
+	db      *sql.DB
+	dialect dialect.Dialect
+	table   string
+	column  string
 }
 
-// Exists constructs an ExistsRule for table.column.
-func Exists(table, column string) ExistsRule {
-	return ExistsRule{table: table, column: column}
+// Exists constructs an ExistsRule for table.column against db.
+func Exists(db *sql.DB, table, column string) ExistsRule {
+	return ExistsRule{db: db, dialect: dialect.SQLite{}, table: table, column: column}
+}
+
+// WithDialect sets the SQL dialect on ExistsRule.
+func (e ExistsRule) WithDialect(d dialect.Dialect) ExistsRule {
+	if d != nil {
+		e.dialect = d
+	}
+	return e
 }
 
 func (e ExistsRule) Validate(field string, value any) string {
+	if e.db == nil {
+		return "validation database not configured"
+	}
 	if err := dialect.ValidateIdentifier(e.table); err != nil {
 		return "invalid validation table"
 	}
 	if err := dialect.ValidateIdentifier(e.column); err != nil {
 		return "invalid validation column"
 	}
-	d := query.DefaultDialect
+	d := e.dialect
+	if d == nil {
+		d = dialect.SQLite{}
+	}
 	q := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s = %s",
 		d.Quote(e.table), d.Quote(e.column), d.Placeholder(1))
 	var count int
-	if err := query.DB().QueryRow(q, value).Scan(&count); err != nil || count == 0 {
+	if err := e.db.QueryRow(q, value).Scan(&count); err != nil || count == 0 {
 		return fmt.Sprintf("selected %s does not exist", strings.TrimSpace(field))
 	}
 	return ""

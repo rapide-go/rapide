@@ -1,56 +1,47 @@
 package cache
 
 import (
-	"sync"
+	"context"
 	"time"
 
-	"github.com/rapide-go/rapide/container"
-	"github.com/rapide-go/rapide/support/manager"
 	"github.com/rapide-go/rapide/support/singleflight"
 )
 
-var rememberFlight singleflight.Group[string, any]
-
-// Store is the contract implemented by all cache drivers (Memory, SQLite, Redis, etc.).
+// Store is the contract implemented by cache backends (Memory, SQLStore, etc.).
 type Store interface {
-	Get(key string) (any, bool)
-	Put(key string, value any, ttl time.Duration)
-	Forget(key string)
-	Flush()
+	Get(ctx context.Context, key string) (any, bool)
+	Put(ctx context.Context, key string, value any, ttl time.Duration) error
+	Delete(ctx context.Context, key string) error
+	Flush(ctx context.Context) error
 }
 
 // TouchableStore is optionally implemented by stores supporting in-place TTL extension.
 type TouchableStore interface {
-	Touch(key string, ttl time.Duration) bool
+	Touch(ctx context.Context, key string, ttl time.Duration) bool
 }
 
-// Manager returns the multi-store *manager.Manager[Store] bound in the container.
-func Manager() *manager.Manager[Store] {
-	return container.Use[*manager.Manager[Store]]()
+// Cache is a context-first, zero-global cache client with Go 1.27 generic methods
+// and built-in singleflight stampede protection.
+type Cache struct {
+	store  Store
+	flight singleflight.Group[string, any]
 }
 
-// Cache is the Rapide facade accessor for the default cache.Store.
-func Cache() Store {
-	if m, err := container.TryUse[*manager.Manager[Store]](); err == nil && m != nil {
-		return m.Default()
+// New constructs a Cache backed by store (defaults to NewMemory() if nil).
+func New(store Store) *Cache {
+	if store == nil {
+		store = NewMemory()
 	}
-	return container.Use[Store]()
+	return &Cache{store: store}
 }
 
-// UseStore resolves a specific named cache store (e.g. cache.UseStore("memory"), cache.UseStore("redis")).
-func UseStore(name string) Store {
-	return Manager().Must(name)
-}
+// Store returns the underlying Store backend.
+func (c *Cache) Store() Store { return c.store }
 
-// Extend registers a custom named cache store factory.
-func Extend(name string, fn manager.Factory[Store]) {
-	Manager().Extend(name, fn)
-}
-
-// Get fetches a strongly-typed value of type T from the active cache Store.
-func Get[T any](key string) (T, bool) {
+// Get fetches a strongly-typed value of type T from the cache.
+func (c *Cache) Get[T any](ctx context.Context, key string) (T, bool) {
 	var zero T
-	raw, ok := Cache().Get(key)
+	raw, ok := c.store.Get(ctx, key)
 	if !ok {
 		return zero, false
 	}
@@ -58,116 +49,57 @@ func Get[T any](key string) (T, bool) {
 	return v, ok
 }
 
-// Remember returns the cached value for key if present; otherwise it invokes fn,
-// stores the result for ttl, and returns it.
-func Remember[T any](key string, ttl time.Duration, fn func() (T, error)) (T, error) {
-	if v, ok := Get[T](key); ok {
-		return v, nil
-	}
-	val, err := fn()
-	if err != nil {
-		return val, err
-	}
-	Cache().Put(key, val, ttl)
-	return val, nil
-}
-
-// Has reports whether key currently exists in the active cache Store.
-func Has(key string) bool {
-	_, ok := Cache().Get(key)
+// Has reports whether key currently exists in the cache.
+func (c *Cache) Has(ctx context.Context, key string) bool {
+	_, ok := c.store.Get(ctx, key)
 	return ok
 }
 
-// Put stores value under key for ttl in the active cache Store.
-func Put(key string, value any, ttl time.Duration) {
-	Cache().Put(key, value, ttl)
+// Put stores value under key for ttl.
+func (c *Cache) Put(ctx context.Context, key string, value any, ttl time.Duration) error {
+	return c.store.Put(ctx, key, value, ttl)
 }
 
-// Forget removes key from the active cache Store.
-func Forget(key string) {
-	Cache().Forget(key)
+// Delete removes key from the cache.
+func (c *Cache) Delete(ctx context.Context, key string) error {
+	return c.store.Delete(ctx, key)
 }
 
-// Flush clears all entries from the active cache Store.
-func Flush() {
-	Cache().Flush()
+// Flush clears all entries from the cache.
+func (c *Cache) Flush(ctx context.Context) error {
+	return c.store.Flush(ctx)
 }
 
-// Touch extends key's TTL without fetching or decoding its payload.
-// Returns true if the key existed and was updated.
-func Touch(key string, ttl time.Duration) bool {
-	st := Cache()
-	if t, ok := st.(TouchableStore); ok {
-		return t.Touch(key, ttl)
-	}
-	if v, ok := st.Get(key); ok {
-		st.Put(key, v, ttl)
-		return true
+// Touch extends key's TTL in place if the backend supports TouchableStore.
+func (c *Cache) Touch(ctx context.Context, key string, ttl time.Duration) bool {
+	if t, ok := c.store.(TouchableStore); ok {
+		return t.Touch(ctx, key, ttl)
 	}
 	return false
 }
 
-// RememberCoalesced works like Remember, but uses Go singleflight so hundreds of
-// concurrent cache misses for the same key execute fn only once (stampede-proof).
-func RememberCoalesced[T any](key string, ttl time.Duration, fn func() (T, error)) (T, error) {
-	if v, ok := Get[T](key); ok {
+// Remember returns the cached value for key if present; otherwise it coalesces concurrent
+// misses via singleflight, invokes fn(ctx), stores the result for ttl, and returns it.
+func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	if v, ok := c.Get[T](ctx, key); ok {
 		return v, nil
 	}
-	raw, err := rememberFlight.Do(key, func() (any, error) {
-		if v, ok := Get[T](key); ok {
+
+	raw, err := c.flight.Do(key, func() (any, error) {
+		if v, ok := c.Get[T](ctx, key); ok {
 			return v, nil
 		}
-		val, err := fn()
+		val, err := fn(ctx)
 		if err != nil {
-			return nil, err
+			return val, err
 		}
-		Cache().Put(key, val, ttl)
+		_ = c.store.Put(ctx, key, val, ttl)
 		return val, nil
 	})
 	if err != nil {
 		var zero T
 		return zero, err
 	}
-	return raw.(T), nil
-}
-
-// RememberForever caches the result of fn without expiration (ttl = 0).
-func RememberForever[T any](key string, fn func() (T, error)) (T, error) {
-	return Remember(key, 0, fn)
-}
-
-var counterMu sync.Mutex
-
-// Increment atomically adds delta (default 1) to an integer counter stored at key and returns the new value.
-func Increment(key string, delta ...int64) int64 {
-	step := int64(1)
-	if len(delta) > 0 {
-		step = delta[0]
-	}
-	counterMu.Lock()
-	defer counterMu.Unlock()
-
-	var cur int64
-	if raw, ok := Cache().Get(key); ok {
-		switch v := raw.(type) {
-		case int64:
-			cur = v
-		case int:
-			cur = int64(v)
-		case float64:
-			cur = int64(v)
-		}
-	}
-	next := cur + step
-	Cache().Put(key, next, 0)
-	return next
-}
-
-// Decrement subtracts delta (default 1) from an integer counter stored at key.
-func Decrement(key string, delta ...int64) int64 {
-	step := int64(1)
-	if len(delta) > 0 {
-		step = delta[0]
-	}
-	return Increment(key, -step)
+	v, _ := raw.(T)
+	return v, nil
 }

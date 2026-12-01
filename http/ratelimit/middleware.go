@@ -7,80 +7,82 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 // LimiterFunc resolves a Limit dynamically for an incoming request.
-type LimiterFunc func(c *ctx.Ctx) Limit
+type LimiterFunc func(r *http.Request) Limit
 
-// Middleware enforces a named rate limiter registered via For(name, fn),
-// emitting standard X-RateLimit-Limit, X-RateLimit-Remaining, and Retry-After headers.
-func Middleware(name string) router.Middleware {
+// Middleware enforces a named rate limiter registered via For(name, fn)
+// on the Default limiter.
+func Middleware(name string) func(http.Handler) http.Handler {
 	return Default.Middleware(name)
 }
 
-// PerMinuteMiddleware creates an inline per-IP rate-limiting middleware without registering a name.
-func PerMinuteMiddleware(maxAttempts int) router.Middleware {
+// PerMinuteMiddleware creates an inline per-IP rate-limiting middleware.
+func PerMinuteMiddleware(maxAttempts int) func(http.Handler) http.Handler {
 	return Default.EnforceLimit("inline", PerMinute(maxAttempts))
 }
 
 // Middleware enforces a named rate limiter on this Limiter instance.
-func (l *Limiter) Middleware(name string) router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
+func (l *Limiter) Middleware(name string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			l.mu.Lock()
 			fn := l.named[name]
 			l.mu.Unlock()
 			if fn == nil {
-				return next(c)
+				next.ServeHTTP(w, r)
+				return
 			}
-			return l.enforce(c, name, fn(c), next)
-		}
+			l.enforce(w, r, name, fn(r), next)
+		})
 	}
 }
 
 // EnforceLimit returns middleware enforcing a fixed Limit partitioned by client IP (or lim.Key).
-func (l *Limiter) EnforceLimit(scope string, lim Limit) router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			return l.enforce(c, scope, lim, next)
-		}
+func (l *Limiter) EnforceLimit(scope string, lim Limit) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			l.enforce(w, r, scope, lim, next)
+		})
 	}
 }
 
-func (l *Limiter) enforce(c *ctx.Ctx, name string, lim Limit, next router.Handler) error {
+func (l *Limiter) enforce(w http.ResponseWriter, r *http.Request, name string, lim Limit, next http.Handler) {
 	if lim.Unlimited {
-		return next(c)
+		next.ServeHTTP(w, r)
+		return
 	}
 	key := lim.Key
 	if key == "" {
-		key = clientIP(c)
+		key = clientIP(r)
 	}
 	res := l.Hit(name+":"+key, lim)
 
-	c.SetHeader("X-RateLimit-Limit", strconv.Itoa(res.Limit))
-	c.SetHeader("X-RateLimit-Remaining", strconv.Itoa(res.Remaining))
+	w.Header().Set("X-RateLimit-Limit", strconv.Itoa(res.Limit))
+	w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(res.Remaining))
 
 	if !res.Allowed {
 		secs := max(int(math.Ceil(res.RetryAfter.Seconds())), 1)
-		c.SetHeader("Retry-After", strconv.Itoa(secs))
-		return ctx.Abort(http.StatusTooManyRequests, fmt.Sprintf("too many requests; retry after %ds", secs))
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprintf(w, `{"status":429,"error":"too many requests; retry after %ds"}`, secs)
+		return
 	}
-	return next(c)
+	next.ServeHTTP(w, r)
 }
 
-func clientIP(c *ctx.Ctx) string {
-	if xff := c.Header("X-Forwarded-For"); xff != "" {
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		if first, _, ok := strings.Cut(xff, ","); ok {
 			return strings.TrimSpace(first)
 		}
 		return strings.TrimSpace(xff)
 	}
-	host, _, err := net.SplitHostPort(c.Request.RemoteAddr)
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil && host != "" {
 		return host
 	}
-	return c.Request.RemoteAddr
+	return r.RemoteAddr
 }

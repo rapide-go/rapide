@@ -5,16 +5,19 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/rapide-go/rapide/http/ctx"
+	"github.com/rapide-go/rapide"
 	"github.com/rapide-go/rapide/http/middleware"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 func TestMaintenanceMode(t *testing.T) {
+	t.Parallel()
+
 	maint := middleware.NewMaintenanceMode()
-	r := router.New()
+	r := rapide.NewRouter()
 	r.Use(maint.Middleware())
-	r.Get("/ping", func(c *ctx.Ctx) error { return c.Text("pong") })
+	r.Get("/ping", func(w http.ResponseWriter, _ *http.Request) error {
+		return rapide.Text(w, http.StatusOK, "pong")
+	})
 
 	// 1. Up -> 200
 	rec1 := httptest.NewRecorder()

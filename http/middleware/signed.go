@@ -5,28 +5,29 @@ import (
 	"strings"
 
 	crypt "github.com/rapide-go/rapide/encryption"
-	"github.com/rapide-go/rapide/http/ctx"
-	router "github.com/rapide-go/rapide/routing"
 )
 
 // Signed verifies that the incoming request URL carries a valid, non-expired HMAC-SHA256
-// signature produced by crypt.SignURL (provides a clean, idiomatic Go API.
-func Signed(secret string) router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
+// signature produced by crypt.SignURL.
+func Signed(secret string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			scheme := "http"
-			if c.Request.TLS != nil || strings.EqualFold(c.Request.Header.Get("X-Forwarded-Proto"), "https") {
+			if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 				scheme = "https"
 			}
-			host := c.Request.Host
+			host := r.Host
 			if host == "" {
 				host = "localhost"
 			}
-			fullURL := scheme + "://" + host + c.Request.URL.RequestURI()
+			fullURL := scheme + "://" + host + r.URL.RequestURI()
 			if err := crypt.VerifyURL(fullURL, secret); err != nil {
-				return &ctx.HTTPError{Code: http.StatusForbidden, Message: "invalid or expired signature"}
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"status":403,"error":"invalid or expired signature"}`))
+				return
 			}
-			return next(c)
-		}
+			next.ServeHTTP(w, r)
+		})
 	}
 }

@@ -1,51 +1,46 @@
 package middleware
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"io"
+	"context"
 	"log/slog"
-
-	"github.com/rapide-go/rapide/http/ctx"
-	applog "github.com/rapide-go/rapide/log"
-	"github.com/rapide-go/rapide/routing"
+	"net/http"
+	"uuid"
 )
 
-const (
-	requestIDKey = "rapide.request_id"
-	reqLoggerKey = "rapide.logger"
-)
+type ctxKeyRequestID struct{}
+type ctxKeyLogger struct{}
 
-// RequestID reads or generates an X-Request-ID header, echoes it on the response,
-// and attaches a request-scoped *slog.Logger with `request_id` to ctx.Ctx.
-func RequestID() router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			id := c.Header("X-Request-ID")
+// RequestID reads or generates an X-Request-ID header (UUIDv7), echoes it on the response,
+// and attaches the request ID and a request-scoped *slog.Logger to r.Context().
+func RequestID(baseLogger *slog.Logger) func(http.Handler) http.Handler {
+	if baseLogger == nil {
+		baseLogger = slog.Default()
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id := r.Header.Get("X-Request-ID")
 			if id == "" {
-				b := make([]byte, 8)
-				_, _ = io.ReadFull(rand.Reader, b)
-				id = hex.EncodeToString(b)
+				id = uuid.NewV7().String()
 			}
-			c.SetHeader("X-Request-ID", id)
-			c.Set(requestIDKey, id)
-			c.Set(reqLoggerKey, applog.Log().With("request_id", id))
-			return next(c)
-		}
+			w.Header().Set("X-Request-ID", id)
+
+			ctx := context.WithValue(r.Context(), ctxKeyRequestID{}, id)
+			ctx = context.WithValue(ctx, ctxKeyLogger{}, baseLogger.With("request_id", id))
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
 	}
 }
 
-// LoggerFrom retrieves the request-scoped *slog.Logger (with request_id and any c.AddContext fields)
-// from c, falling back to the global Rapide logger.
-func LoggerFrom(c *ctx.Ctx) *slog.Logger {
-	base := applog.Log()
-	if v, ok := c.Get(reqLoggerKey); ok {
-		if l, ok := v.(*slog.Logger); ok && l != nil {
-			base = l
-		}
+// RequestIDFrom returns the request ID stored in ctx, if any.
+func RequestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(ctxKeyRequestID{}).(string)
+	return id
+}
+
+// LoggerFrom retrieves the request-scoped *slog.Logger from ctx, falling back to slog.Default().
+func LoggerFrom(ctx context.Context) *slog.Logger {
+	if l, ok := ctx.Value(ctxKeyLogger{}).(*slog.Logger); ok && l != nil {
+		return l
 	}
-	if attrs := c.ContextAttrs(); len(attrs) > 0 {
-		return base.With(attrs...)
-	}
-	return base
+	return slog.Default()
 }

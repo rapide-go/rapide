@@ -2,11 +2,11 @@ package openapi
 
 import (
 	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
 
-	"github.com/rapide-go/rapide/http/ctx"
-	"github.com/rapide-go/rapide/routing"
+	"github.com/rapide-go/rapide"
 )
 
 // Spec is a minimal, valid OpenAPI 3.1.0 document generated directly from Rapide typed routes.
@@ -22,7 +22,7 @@ type Info struct {
 }
 
 // Generate inspects all registered routes on r and builds an OpenAPI 3.1 Spec automatically.
-func Generate(r *router.Router, title, version string) Spec {
+func Generate(r *rapide.Router, title, version string) Spec {
 	spec := Spec{
 		OpenAPI: "3.1.0",
 		Info:    Info{Title: title, Version: version},
@@ -77,9 +77,9 @@ func responseEntry(desc string, outType reflect.Type) map[string]any {
 }
 
 // Mount registers `/openapi.json` and an interactive `/docs` UI on the router.
-func Mount(r *router.Router, title, version string) {
-	r.Get("/openapi.json", func(c *ctx.Ctx) error {
-		return c.JSON(Generate(r, title, version))
+func Mount(r *rapide.Router, title, version string) {
+	r.Get("/openapi.json", func(w http.ResponseWriter, _ *http.Request) error {
+		return rapide.JSON(w, http.StatusOK, Generate(r, title, version))
 	})
 
 	docsHTML := fmt.Sprintf(`<!DOCTYPE html>
@@ -91,7 +91,7 @@ func Mount(r *router.Router, title, version string) {
 </body>
 </html>`, title)
 
-	r.Get("/docs", func(c *ctx.Ctx) error {
-		return c.HTML([]byte(docsHTML))
+	r.Get("/docs", func(w http.ResponseWriter, _ *http.Request) error {
+		return rapide.HTML(w, http.StatusOK, docsHTML)
 	})
 }

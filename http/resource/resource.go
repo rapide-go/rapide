@@ -1,9 +1,5 @@
 package resource
 
-import (
-	"github.com/rapide-go/rapide/database/query"
-)
-
 // Transformer maps a domain model T into an API response DTO R.
 type Transformer[T, R any] func(item T) R
 
@@ -47,20 +43,15 @@ func Collection[T, R any](items []T, fn Transformer[T, R]) List[R] {
 	return List[R]{Data: out}
 }
 
-// FromPage transforms a query.Page[T] into Paginated[R] while preserving pagination metadata.
-func FromPage[T, R any](page query.Page[T], fn Transformer[T, R]) Paginated[R] {
-	out := make([]R, len(page.Data))
-	for i, it := range page.Data {
+// FromPage transforms a slice []T and PageMeta into Paginated[R].
+func FromPage[T, R any](items []T, meta PageMeta, fn Transformer[T, R]) Paginated[R] {
+	out := make([]R, len(items))
+	for i, it := range items {
 		out[i] = fn(it)
 	}
 	return Paginated[R]{
 		Data: out,
-		Meta: PageMeta{
-			Total:       page.Total,
-			PerPage:     page.PerPage,
-			CurrentPage: page.CurrentPage,
-			LastPage:    page.LastPage,
-		},
+		Meta: meta,
 	}
 }
 

@@ -1,20 +1,21 @@
 package auth
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"strings"
 
-	"github.com/rapide-go/rapide/http/ctx"
-	"github.com/rapide-go/rapide/routing"
 	"github.com/rapide-go/rapide/session"
 )
 
 const sessionUserIDKey = "rapide.auth.user_id"
 
-// Login regenerates the session ID (preventing session fixation) and stores the authenticated user's ID.
-func Login(c *ctx.Ctx, userID any) error {
-	sess := session.Current(c)
+// Login regenerates the session ID (preventing session fixation) and stores userID.
+func Login(ctx context.Context, userID any) error {
+	sess := session.FromContext(ctx)
 	if sess == nil {
-		return ctx.Abort(500, "session middleware is required for auth.Login")
+		return errors.New("auth: session middleware is required for Login")
 	}
 	sess.Regenerate()
 	sess.Set(sessionUserIDKey, userID)
@@ -22,15 +23,15 @@ func Login(c *ctx.Ctx, userID any) error {
 }
 
 // Logout invalidates the active session and rotates its ID.
-func Logout(c *ctx.Ctx) {
-	if sess := session.Current(c); sess != nil {
+func Logout(ctx context.Context) {
+	if sess := session.FromContext(ctx); sess != nil {
 		sess.Invalidate()
 	}
 }
 
 // SessionUserID returns the raw user ID stored in the active session, if any.
-func SessionUserID(c *ctx.Ctx) (any, bool) {
-	sess := session.Current(c)
+func SessionUserID(ctx context.Context) (any, bool) {
+	sess := session.FromContext(ctx)
 	if sess == nil {
 		return nil, false
 	}
@@ -41,90 +42,86 @@ func SessionUserID(c *ctx.Ctx) (any, bool) {
 	return id, true
 }
 
-// ResolveSession returns the authenticated user U from the request context or lazily loads it
-// from the active session via loader, caching the resolved user on ctx.Ctx for subsequent calls.
-func ResolveSession[U any](c *ctx.Ctx, loader func(userID any) (U, error)) (U, bool) {
-	if u, ok := User[U](c); ok {
-		return u, true
+// ResolveSession returns the authenticated user U from ctx or loads it from the session via loader.
+func ResolveSession[U any](ctx context.Context, loader func(ctx context.Context, userID any) (U, error)) (U, context.Context, bool) {
+	if u, ok := FromContext[U](ctx); ok {
+		return u, ctx, true
 	}
 	var zero U
-	id, ok := SessionUserID(c)
+	id, ok := SessionUserID(ctx)
 	if !ok {
-		return zero, false
+		return zero, ctx, false
 	}
-	user, err := loader(id)
+	user, err := loader(ctx, id)
 	if err != nil {
-		return zero, false
+		return zero, ctx, false
 	}
-	SetUser(c, user)
-	return user, true
+	return user, WithUser(ctx, user), true
 }
 
-// Check reports whether an authenticated user of type U is present on the request context.
-func Check[U any](c *ctx.Ctx) bool {
-	_, ok := User[U](c)
-	return ok
-}
-
-// Guest reports whether no authenticated user of type U is present on the request context.
-func Guest[U any](c *ctx.Ctx) bool {
-	return !Check[U](c)
-}
-
-// Session creates a stateful web authentication middleware backed by http/session.
-// It reads the logged-in user ID from the session, loads the typed user U via loader,
-// and attaches U to ctx.Ctx (retrievable via auth.User[U](c) / auth.MustUser[U](c)).
-func Session[U any](loader func(userID any) (U, error)) router.Middleware {
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			if session.Current(c) == nil {
-				return ctx.Unauthorized("session required")
+// Session creates a stateful web authentication middleware backed by session.
+func Session[U any](loader func(ctx context.Context, userID any) (U, error)) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if session.FromContext(r.Context()) == nil {
+				writeJSONError(w, http.StatusUnauthorized, "session required")
+				return
 			}
-			if _, ok := ResolveSession(c, loader); !ok {
-				return ctx.Unauthorized("unauthenticated")
+			_, nextCtx, ok := ResolveSession(r.Context(), loader)
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "unauthenticated")
+				return
 			}
-			return next(c)
-		}
+			next.ServeHTTP(w, r.WithContext(nextCtx))
+		})
 	}
 }
 
-// SessionRedirect enforces stateful session auth like Session, redirecting unauthenticated
-// browser requests to loginURL (or returning 401 when the client expects JSON).
-func SessionRedirect[U any](loginURL string, loader func(userID any) (U, error)) router.Middleware {
+// SessionRedirect enforces stateful session auth, redirecting unauthenticated browser requests
+// to loginURL (or returning 401 when the client expects JSON).
+func SessionRedirect[U any](loginURL string, loader func(ctx context.Context, userID any) (U, error)) func(http.Handler) http.Handler {
 	if loginURL == "" {
 		loginURL = "/login"
 	}
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			if _, ok := ResolveSession(c, loader); !ok {
-				if c.WantsJSON() {
-					return ctx.Unauthorized("unauthenticated")
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, nextCtx, ok := ResolveSession(r.Context(), loader)
+			if !ok {
+				if wantsJSON(r) {
+					writeJSONError(w, http.StatusUnauthorized, "unauthenticated")
+					return
 				}
-				return c.Redirect(http.StatusFound, loginURL)
+				http.Redirect(w, r, loginURL, http.StatusFound)
+				return
 			}
-			return next(c)
-		}
+			next.ServeHTTP(w, r.WithContext(nextCtx))
+		})
 	}
 }
 
-// APIKey creates a middleware that authenticates requests via an API key header (e.g. "X-API-Key")
-// and attaches the resolved typed principal U to ctx.Ctx.
-func APIKey[U any](headerName string, resolver func(apiKey string) (U, error)) router.Middleware {
+// APIKey creates a middleware that authenticates requests via an API key header (e.g. "X-API-Key").
+func APIKey[U any](headerName string, resolver func(ctx context.Context, apiKey string) (U, error)) func(http.Handler) http.Handler {
 	if headerName == "" {
 		headerName = "X-API-Key"
 	}
-	return func(next router.Handler) router.Handler {
-		return func(c *ctx.Ctx) error {
-			key := c.Header(headerName)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := r.Header.Get(headerName)
 			if key == "" {
-				return ctx.Unauthorized("missing API key")
+				writeJSONError(w, http.StatusUnauthorized, "missing API key")
+				return
 			}
-			principal, err := resolver(key)
+			principal, err := resolver(r.Context(), key)
 			if err != nil {
-				return ctx.Unauthorized("invalid API key")
+				writeJSONError(w, http.StatusUnauthorized, "invalid API key")
+				return
 			}
-			SetUser(c, principal)
-			return next(c)
-		}
+			next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), principal)))
+		})
 	}
+}
+
+func wantsJSON(r *http.Request) bool {
+	accept := r.Header.Get("Accept")
+	return strings.Contains(accept, "application/json") || r.Header.Get("X-Inertia") == "true"
 }
